@@ -1,0 +1,80 @@
+name: Bug 反馈
+description: 报告插件运行、登录、模型对话、签到或余额显示中的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认日志与截图**不包含**访问令牌、MAC 密钥、手机号、验证码或数据库文件。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简要说明发生了什么。
+      placeholder: 例如：在 Magpie 中选择平台模型后请求失败，提示无法连接本地服务。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 Magpie 并进入 ...
+        2. 选择模型 ...
+        3. 发送消息 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: 插件版本
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: magpie-version
+    attributes:
+      label: Magpie 版本 / 安装方式
+      placeholder: 例如：Magpie 桌面端最新版，通过 github:Nana7mi0721/xiaxiaozhi 安装
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块
+      multiple: true
+      options:
+        - 登录 / 凭据
+        - 平台模型（aq-gateway-*）
+        - 个人套餐模型（lingxi-hangyan-*）
+        - 每日签到 / 福利领取
+        - 余额 / 用量显示
+        - 本地服务启动
+        - 安装 / 更新
+        - 其他
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或报错
+      description: 请先移除令牌、密钥、手机号与验证码。
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交确认
+      options:
+        - label: 我已搜索现有 Issue，确认没有重复报告。
+          required: true
+        - label: 我已确认内容中不包含真实凭据、手机号或验证码。
+          required: true

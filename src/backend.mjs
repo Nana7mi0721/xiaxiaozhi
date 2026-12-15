@@ -1,0 +1,664 @@
+import { spawn as spawnChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ApiError,
+  AuthExpiredError,
+  BackendUnavailableError,
+  UpstreamChatError,
+  isAbortError,
+} from "./errors.mjs";
+import {
+  cancelBody,
+  extractErrorMessage,
+  joinURL,
+  normalizeFetchError,
+  parseJsonResponse,
+  parseJsonSafe,
+  withTimeout,
+} from "./http.mjs";
+import { macJson, macRequest } from "./mac.mjs";
+import { encryptPhoneForCheck, encryptPhoneForSms, validatePhone } from "./rsa.mjs";
+
+const PATHS = {
+  health: "/api/desktop/health",
+  lastLogin: "/api/desktop/auth/last-login",
+  currentUser: "/api/proxy/assistant/auth/current",
+  campusConfig: "/api/desktop/campus-edition-config",
+  smsSend: "/api/proxy/assistant/auth/sms/send",
+  smsCheck: "/api/proxy/assistant/auth/login/check",
+  smsLogin: "/api/proxy/assistant/auth/login",
+  models: "/api/desktop/models/options",
+  hangyanToken: "/api/desktop/hangyan/token",
+  hangyanRefresh: "/api/desktop/hangyan/token/refresh",
+  hangyanBalance: "/api/desktop/hangyan/balance",
+  tokens: "/api/desktop/my-space/tokens",
+  activityConfig: "/api/proxy/fee-meter/assistant/activity/power/config",
+  activityEligibility: "/api/proxy/fee-meter/assistant/activity/power/eligibility",
+  activitySummary: "/api/proxy/fee-meter/assistant/activity/power/account/summary",
+  activityReceive: "/api/proxy/fee-meter/assistant/activity/power/gifts/receive",
+  tokenAccount: "/api/proxy/fee-meter/api/token-accounts/getAccountInfo",
+  localStream: "/api/local/chat/stream",
+  localBlock: "/api/local/chat/block",
+};
+
+function isObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function looksLikeLogin(raw) {
+  if (!isObject(raw)) return false;
+  return Boolean(raw.accessToken || raw.access_token || raw.macKey || raw.mac_key);
+}
+
+export function createBackendClient({
+  options,
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  spawnImpl = spawnChildProcess,
+  fsImpl = fs,
+  log = () => {},
+}) {
+  const baseURL = options.backendURL;
+  const requestTimeoutMs = options.requestTimeoutMs;
+  let ready = false;
+  let ensurePromise = null;
+
+  function debugLog(message, detail = {}) {
+    if (!options.debug) return;
+    const safe = {};
+    for (const key of ["method", "path", "status", "attempt"]) {
+      if (detail[key] !== undefined) safe[key] = detail[key];
+    }
+    log("debug", `${message}${Object.keys(safe).length ? ` ${JSON.stringify(safe)}` : ""}`);
+  }
+
+  function urlFor(apiPath) {
+    try {
+      return new URL(joinURL(baseURL, apiPath));
+    } catch {
+      throw new BackendUnavailableError("厦小智本地服务地址无效，请检查插件选项 backendURL。");
+    }
+  }
+
+  async function plainRequest(
+    apiPath,
+    { method = "GET", body, headers = {}, signal, timeoutMs = requestTimeoutMs, accept = "application/json" } = {},
+  ) {
+    const url = urlFor(apiPath);
+    let requestBody;
+    const requestHeaders = new Headers(headers);
+    requestHeaders.set("accept", accept);
+    if (body !== undefined && body !== null) {
+      requestBody = typeof body === "string" ? body : JSON.stringify(body);
+      if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
+    }
+    const timed = withTimeout(signal, timeoutMs);
+    debugLog("backend request", { method, path: apiPath });
+    try {
+      return await fetchImpl(url.href, {
+        method,
+        headers: requestHeaders,
+        body: requestBody,
+        signal: timed.signal,
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      throw normalizeFetchError(error);
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  async function plainJson(apiPath, {
+    method = "GET",
+    body,
+    headers,
+    signal,
+    timeoutMs = requestTimeoutMs,
+    allowMissingData = false,
+  } = {}) {
+    const response = await plainRequest(apiPath, {
+      method,
+      body,
+      headers,
+      signal,
+      timeoutMs,
+    });
+    if (allowMissingData && response.ok) {
+      const text = await response.text();
+      const payload = parseJsonSafe(text);
+      if (payload && typeof payload === "object" && "code" in payload) {
+        const code = String(payload.code ?? "").trim().toUpperCase();
+        if (["0", "200", "1", "0000", "SUCCESS", "OK"].includes(code)) {
+          return "data" in payload ? payload.data : {};
+        }
+        if (["401", "TOKEN_INVALID", "TOKEN_EXPIRED", "AUTH_EXPIRED", "SESSION_EXPIRED"].includes(code)) {
+          throw new AuthExpiredError();
+        }
+        throw new ApiError({
+          status: Number(code) >= 400 && Number(code) < 600 ? Number(code) : 400,
+          code: code || "API_ERROR",
+          message: extractErrorMessage(payload, "短信发送失败，请稍后重试。"),
+          type: "api_error",
+        });
+      }
+      return payload ?? {};
+    }
+    return parseJsonResponse(response, { authMode: false });
+  }
+
+  async function checkHealth(signal) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    try {
+      const response = await plainRequest(PATHS.health, {
+        signal,
+        timeoutMs: 1500,
+        accept: "application/json",
+      });
+      if (!response.ok) {
+        await cancelBody(response);
+        return false;
+      }
+      const text = await response.text();
+      const payload = parseJsonSafe(text);
+      if (!payload || typeof payload !== "object") return false;
+      const status = String(payload.status ?? "").toLowerCase();
+      return !["error", "down", "unhealthy", "failed"].includes(status);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return false;
+    }
+  }
+
+  function candidateExecutables() {
+    const out = [];
+    const rawPath = String(options.desktopPath ?? "").trim();
+    if (!rawPath) return out;
+    if (/\.exe$/i.test(rawPath)) {
+      out.push(rawPath);
+      return out;
+    }
+    const installDirs = [rawPath];
+    if (rawPath === options.desktopPath) {
+      const localAppData = process.env.LOCALAPPDATA;
+      if (localAppData) installDirs.push(path.join(localAppData, "Programs", "fxz-desktop-xiaxiaozhi"));
+      installDirs.push("C:\\Program Files\\fxz-desktop-xiaxiaozhi");
+    }
+    for (const dir of installDirs) {
+      out.push(path.join(dir, "fxz-desktop-xiaxiaozhi.exe"));
+      try {
+        const versionsDir = path.join(dir, "versions");
+        const dirs = fsImpl
+          .readdirSync(versionsDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+        for (const name of dirs) {
+          out.push(path.join(versionsDir, name, "fxz-desktop-xiaxiaozhi.exe"));
+        }
+      } catch {}
+      out.push(path.join(dir, "launcher", "fxz-desktop-xiaxiaozhi.exe"));
+      out.push(path.join(dir, "launcher", "fxz-desktop-launcher.exe"));
+    }
+    return out;
+  }
+
+  function resolveExecutable() {
+    for (const candidate of candidateExecutables()) {
+      try {
+        if (fsImpl.existsSync(candidate) && fsImpl.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+    return "";
+  }
+
+  async function startDesktop(signal) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    if (process.platform !== "win32" && typeof spawnImpl !== "function") {
+      throw new BackendUnavailableError("请先启动厦小智客户端。");
+    }
+    const executable = resolveExecutable();
+    if (!executable) {
+      throw new BackendUnavailableError(
+        `未找到厦小智客户端可执行文件（${options.desktopPath}）。请先启动厦小智客户端，或在插件选项中设置 desktopPath。`,
+      );
+    }
+    debugLog("starting desktop client", { path: executable });
+    try {
+      const child = spawnImpl(executable, ["--hidden"], {
+        cwd: path.dirname(executable),
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child?.on?.("error", () => {});
+      child?.unref?.();
+    } catch (error) {
+      throw new BackendUnavailableError(
+        `自动启动厦小智客户端失败：${extractErrorMessage(error?.message ?? "", "请手动启动厦小智客户端。")}`,
+      );
+    }
+  }
+
+  async function waitForHealth(signal, timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      try {
+        if (await checkHealth(signal)) return;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastError = error;
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 400);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    throw new BackendUnavailableError(
+      lastError
+        ? `厦小智本地服务启动超时：${extractErrorMessage(lastError.message, "请手动打开厦小智客户端后重试。")}`
+        : "厦小智本地服务启动超时，请手动打开厦小智客户端后重试。",
+    );
+  }
+
+  async function ensureRunning({ signal } = {}) {
+    if (ready) return true;
+    if (ensurePromise) return ensurePromise;
+    ensurePromise = (async () => {
+      if (await checkHealth(signal)) {
+        ready = true;
+        return true;
+      }
+      if (!options.autoStartBackend) {
+        throw new BackendUnavailableError(
+          "无法连接厦小智本地服务。请先启动厦小智客户端，或在插件选项中开启自动启动。",
+        );
+      }
+      await startDesktop(signal);
+      await waitForHealth(signal, 25000);
+      ready = true;
+      return true;
+    })();
+    try {
+      return await ensurePromise;
+    } finally {
+      ensurePromise = null;
+    }
+  }
+
+  function markDown() {
+    ready = false;
+  }
+
+  async function getLastLogin({ signal } = {}) {
+    try {
+      const data = await plainJson(PATHS.lastLogin, { signal, timeoutMs: 10000 });
+      return looksLikeLogin(data) ? data : null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async function getCurrentUser(credentials, { signal } = {}) {
+    return macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.currentUser,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+  }
+
+  async function getCampusEditionConfig({ signal } = {}) {
+    const fallback = {
+      campusEditionEnabled: false,
+      loginAutoRegisterEnabled: false,
+      requiredNetworkProfile: "school",
+      collegePackageRulesJson: null,
+    };
+    try {
+      const data = await plainJson(PATHS.campusConfig, {
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 8000),
+      });
+      return isObject(data) ? { ...fallback, ...data } : fallback;
+    } catch (error) {
+      if (error instanceof AuthExpiredError || signal?.aborted) throw error;
+      return fallback;
+    }
+  }
+
+  async function sendSmsCode(phone, { signal } = {}) {
+    const encrypted = encryptPhoneForSms(validatePhone(phone));
+    return plainJson(PATHS.smsSend, {
+      method: "POST",
+      body: { phone: encrypted, clientType: "DESKTOP" },
+      signal,
+      allowMissingData: true,
+    });
+  }
+
+  async function checkSmsSession(phone, { signal } = {}) {
+    const encrypted = encryptPhoneForCheck(validatePhone(phone));
+    const data = await plainJson(PATHS.smsCheck, {
+      method: "POST",
+      body: {
+        phone: encrypted,
+        loginType: "SMS",
+        clientType: "DESKTOP",
+        networkProfile: options.networkProfile,
+      },
+      signal,
+    });
+    return isObject(data) ? data : { hasActiveSession: false };
+  }
+
+  async function loginBySms(phone, smsCode, { signal, networkProfile } = {}) {
+    const profile = String(networkProfile || options.networkProfile || "school").trim();
+    let campusEditionAutoRegister = false;
+    let collegePackageRulesJson = null;
+    if (profile.toLowerCase() === "school") {
+      const campus = await getCampusEditionConfig({ signal });
+      campusEditionAutoRegister =
+        campus.campusEditionEnabled === true && campus.loginAutoRegisterEnabled === true;
+      collegePackageRulesJson =
+        campusEditionAutoRegister && campus.collegePackageRulesJson
+          ? campus.collegePackageRulesJson
+          : null;
+    }
+    const encrypted = encryptPhoneForSms(validatePhone(phone));
+    const data = await plainJson(PATHS.smsLogin, {
+      method: "POST",
+      body: {
+        phone: encrypted,
+        smsCode: String(smsCode ?? "").trim(),
+        loginType: "SMS",
+        clientType: "DESKTOP",
+        networkProfile: profile,
+        campusEditionAutoRegister,
+        collegePackageRulesJson,
+      },
+      signal,
+    });
+    if (!isObject(data)) {
+      throw new ApiError({
+        status: 502,
+        code: "EMPTY_LOGIN_RESPONSE",
+        message: "厦小智登录响应为空，请稍后重试。",
+      });
+    }
+    return data;
+  }
+
+  async function getModelOptions(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.models,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.models)) return data.models;
+    if (Array.isArray(data?.options)) return data.options;
+    if (Array.isArray(data?.list)) return data.list;
+    return [];
+  }
+
+  async function getHangyanToken(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.hangyanToken,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function refreshHangyanToken(credentials, { signal } = {}) {
+    return macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.hangyanRefresh,
+      method: "POST",
+      body: {},
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+  }
+
+  async function getHangyanBalance(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.hangyanBalance,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function getActivityConfig(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.activityConfig,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function getActivityEligibility(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.activityEligibility,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function getActivitySummary(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.activitySummary,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function receiveActivityGift(
+    credentials,
+    { giftType, idempotencyKey },
+    { signal } = {},
+  ) {
+    return macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.activityReceive,
+      method: "POST",
+      body: { giftType, idempotencyKey },
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+  }
+
+  async function getTokenAccount(credentials, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.tokenAccount,
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    return isObject(data) ? data : null;
+  }
+
+  async function createApiKey(credentials, name, { signal } = {}) {
+    const data = await macJson({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: PATHS.tokens,
+      method: "POST",
+      body: { name },
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    if (!isObject(data) || typeof data.key !== "string" || !data.key) {
+      throw new ApiError({
+        status: 502,
+        code: "LOCAL_KEY_CREATE_FAILED",
+        message: "厦小智未返回可用的本地访问令牌。",
+      });
+    }
+    return data;
+  }
+
+  async function deleteApiKey(credentials, id, { signal } = {}) {
+    const keyId = String(id ?? "").trim();
+    if (!keyId) return false;
+    const response = await macRequest({
+      fetchImpl,
+      baseURL,
+      auth: credentials,
+      path: `${PATHS.tokens}/${encodeURIComponent(keyId)}`,
+      method: "DELETE",
+      signal,
+      timeoutMs: requestTimeoutMs,
+      networkProfile: options.networkProfile,
+    });
+    if (response.status === 401 || response.headers.get("x-fxz-auth-failure")) {
+      await cancelBody(response);
+      throw new AuthExpiredError();
+    }
+    if (response.status === 404) {
+      await cancelBody(response);
+      return false;
+    }
+    if (!response.ok && response.status !== 204) {
+      const text = await response.text();
+      throw new ApiError({
+        status: response.status,
+        code: `HTTP_${response.status}`,
+        message: extractErrorMessage(parseJsonSafe(text) ?? text, "删除本地访问令牌失败。"),
+      });
+    }
+    await cancelBody(response);
+    return true;
+  }
+
+  async function chatLocalStream(localApiKey, body, { signal } = {}) {
+    return localChatRequest(PATHS.localStream, localApiKey, body, "text/event-stream", signal);
+  }
+
+  async function chatLocalBlock(localApiKey, body, { signal } = {}) {
+    return localChatRequest(PATHS.localBlock, localApiKey, body, "application/json", signal);
+  }
+
+  async function localChatRequest(apiPath, localApiKey, body, accept, signal) {
+    const url = urlFor(apiPath);
+    debugLog("local chat request", { path: apiPath });
+    try {
+      return await fetchImpl(url.href, {
+        method: "POST",
+        headers: {
+          accept,
+          "content-type": "application/json",
+          authorization: `Bearer ${localApiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      markDown();
+      throw normalizeFetchError(error);
+    }
+  }
+
+  async function chatHangyan({ url, token, body, stream, signal }) {
+    debugLog("hangyan chat request", { path: url });
+    try {
+      return await fetchImpl(url, {
+        method: "POST",
+        headers: {
+          accept: stream ? "text/event-stream" : "application/json",
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      throw new UpstreamChatError("个人套餐上游网络连接失败，请检查网络或代理后重试。", {
+        status: 502,
+        code: "HANGYAN_NETWORK_ERROR",
+      });
+    }
+  }
+
+  return {
+    baseURL,
+    ensureRunning,
+    markDown,
+    checkHealth: () => checkHealth(),
+    getLastLogin,
+    getCurrentUser,
+    getCampusEditionConfig,
+    sendSmsCode,
+    checkSmsSession,
+    loginBySms,
+    getModelOptions,
+    getHangyanToken,
+    refreshHangyanToken,
+    getHangyanBalance,
+    getActivityConfig,
+    getActivityEligibility,
+    getActivitySummary,
+    receiveActivityGift,
+    getTokenAccount,
+    createApiKey,
+    deleteApiKey,
+    chatLocalStream,
+    chatLocalBlock,
+    chatHangyan,
+  };
+}

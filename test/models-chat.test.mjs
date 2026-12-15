@@ -1,0 +1,869 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  buildConfigModels,
+  buildProviderModels,
+  fallbackCatalog,
+  hangyanUpstreamModel,
+  normalizeCatalog,
+  normalizeCatalogEntry,
+  normalizeModelKind,
+  normalizeRequestedModelId,
+  providerDisplayName,
+  resolveModelRoute,
+  toConfigModel,
+  toProviderModel,
+} from "../src/models.mjs";
+import {
+  adaptLocalBlockResponse,
+  adaptLocalStreamResponse,
+  aggregateLocalBlockPayload,
+  buildHangyanPayload,
+  buildLocalChatPayload,
+  buildLocalMessages,
+  deriveConversationId,
+  mapLocalChatError,
+  normalizeContentForLocal,
+  parseSseStream,
+  readLocalErrorResponse,
+} from "../src/local-chat.mjs";
+import { createChatRuntime } from "../src/chat.mjs";
+import { normalizeCredentials, toAuthSuccess } from "../src/credentials.mjs";
+import { SESSION_ID_HEADER } from "../src/constants.mjs";
+import { XiaXiaozhiPlugin, _internal } from "../index.mjs";
+
+function jsonResponse(payload, status = 200, headers = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function sseResponse(text, status = 200) {
+  return new Response(text, {
+    status,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+function streamChunks(chunks) {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+}
+
+function parseSseData(text) {
+  return text
+    .split("\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => line.slice(6));
+}
+
+test("fallbackCatalog 返回 23 个内置模型副本", () => {
+  const first = fallbackCatalog();
+  assert.equal(first.length, 23);
+  assert.ok(first.every((model) => model.id && model.name && model.kind && model.tag));
+  first[0].name = "changed";
+  assert.notEqual(fallbackCatalog()[0].name, "changed");
+});
+
+test("normalizeCatalog 归一化目录并过滤禁用与重复模型", () => {
+  const catalog = normalizeCatalog({
+    models: [
+      {
+        modelCode: "aq-gateway-demo",
+        displayName: "Demo",
+        invokeMode: "PLATFORM_PROXY",
+        contextSize: "64000",
+        supportImageInput: true,
+        modelDescription: "第一行\n第二行",
+      },
+      { id: "aq-gateway-demo", displayName: "重复" },
+      {
+        id: "lingxi-hangyan-demo",
+        invokeMode: "CLIENT_DIRECT",
+        context_size: 128000,
+        capabilities: { input: { image: true } },
+      },
+      { id: "disabled-model", enabled: false },
+      {
+        id: "custom-direct",
+        modelSourceType: "USER_CUSTOM_DIRECT",
+        modalities: { input: ["text", "image"] },
+      },
+    ],
+  });
+  assert.equal(catalog.length, 3);
+  assert.deepEqual(catalog[0], {
+    id: "aq-gateway-demo",
+    name: "Demo",
+    context: 64000,
+    image: true,
+    kind: "platform",
+    tag: "限时福利",
+    description: "第一行 第二行",
+  });
+  assert.equal(catalog[1].kind, "hangyan");
+  assert.equal(catalog[1].tag, "个人套餐");
+  assert.equal(catalog[1].image, true);
+  assert.equal(catalog[2].kind, "hangyan");
+  assert.equal(catalog[2].image, true);
+  assert.equal(normalizeModelKind({}, "aq-gateway-x"), "platform");
+  assert.equal(normalizeModelKind({ invokeMode: "PLATFORM_PROXY" }, "unknown"), "platform");
+  assert.equal(normalizeCatalog(null).length, 0);
+  assert.equal(normalizeCatalog({ options: [{ id: "x" }] }).length, 1);
+  assert.equal(normalizeCatalog({ list: [{ id: "y" }] }).length, 1);
+});
+
+test("toConfigModel 与 toProviderModel 标记平台/个人套餐能力差异", () => {
+  const platform = normalizeCatalogEntry({
+    id: "aq-gateway-demo",
+    displayName: "平台",
+    supportImageInput: true,
+    contextSize: 100000,
+  });
+  const hangyan = normalizeCatalogEntry({
+    id: "lingxi-hangyan-demo",
+    displayName: "套餐",
+    contextSize: 10000,
+  });
+  const cfgPlatform = toConfigModel(platform);
+  assert.equal(cfgPlatform.tool_call, false);
+  assert.equal(cfgPlatform.attachment, true);
+  assert.equal(cfgPlatform.limit.output, 32768);
+  assert.deepEqual(cfgPlatform.modalities.input, ["text", "image"]);
+  const cfgHangyan = toConfigModel(hangyan);
+  assert.equal(cfgHangyan.tool_call, true);
+  assert.equal(cfgHangyan.attachment, false);
+  assert.equal(cfgHangyan.limit.output, 10000);
+
+  const providerHangyan = toProviderModel(hangyan, "http://127.0.0.1:18530/");
+  assert.equal(providerHangyan.api.url, "http://127.0.0.1:18530/v1");
+  assert.equal(providerHangyan.api.npm, "@ai-sdk/openai-compatible");
+  assert.equal(providerHangyan.capabilities.toolcall, true);
+  assert.equal(providerHangyan.capabilities.attachment, false);
+  assert.equal(providerHangyan.status, "active");
+
+  const builtCfg = buildConfigModels([platform, hangyan]);
+  assert.deepEqual(Object.keys(builtCfg), ["aq-gateway-demo", "lingxi-hangyan-demo"]);
+  const builtProvider = buildProviderModels([platform, hangyan], "http://127.0.0.1:18530");
+  assert.equal(builtProvider["aq-gateway-demo"].capabilities.toolcall, false);
+  assert.equal(builtProvider["lingxi-hangyan-demo"].capabilities.toolcall, true);
+});
+
+test("normalizeRequestedModelId、hangyanUpstreamModel 与 resolveModelRoute 路由模型", () => {
+  assert.equal(
+    normalizeRequestedModelId("xiaxiaozhi/lingxi-hangyan-ydy-glm-5.4"),
+    "lingxi-hangyan-ydy-glm-5.4",
+  );
+  assert.equal(normalizeRequestedModelId("  "), "");
+  assert.equal(hangyanUpstreamModel("lingxi-hangyan-ydy-glm-5.4"), "ydy-glm-5.4");
+  assert.equal(hangyanUpstreamModel("aq-gateway-demo"), "aq-gateway-demo");
+
+  const catalog = fallbackCatalog();
+  const platform = resolveModelRoute(
+    "xiaxiaozhi/aq-gateway-deepseek-v4-flash_xiamendx",
+    catalog,
+  );
+  assert.equal(platform.kind, "platform");
+  assert.equal(platform.id, "aq-gateway-deepseek-v4-flash_xiamendx");
+  assert.equal(platform.upstreamModel, "aq-gateway-deepseek-v4-flash_xiamendx");
+  const hangyan = resolveModelRoute("lingxi-hangyan-ydy-glm-5.4", catalog);
+  assert.equal(hangyan.kind, "hangyan");
+  assert.equal(hangyan.upstreamModel, "ydy-glm-5.4");
+  assert.equal(hangyan.meta.tag, "个人套餐");
+  const unknownHangyan = resolveModelRoute("lingxi-hangyan-unknown", []);
+  assert.equal(unknownHangyan.kind, "hangyan");
+  assert.equal(unknownHangyan.upstreamModel, "unknown");
+  assert.equal(unknownHangyan.meta.image, false);
+  const unknownPlatform = resolveModelRoute("aq-gateway-unknown", []);
+  assert.equal(unknownPlatform.kind, "platform");
+  assert.equal(providerDisplayName({ name: "测试模型" }), "测试模型");
+  assert.equal(providerDisplayName(null), "厦小智");
+});
+
+test("buildLocalMessages 只保留系统提示与当前轮用户消息", () => {
+  const out = buildLocalMessages([
+    { role: "system", content: "S1" },
+    { role: "developer", content: "S2" },
+    { role: "user", content: "old" },
+    { role: "assistant", content: "old answer" },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "latest" },
+        { type: "image_url", image_url: { url: "https://img.example/a.png" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "call_1", name: "lookup", content: "tool result" },
+  ]);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[0], { role: "system", content: "S1\n\nS2" });
+  assert.deepEqual(out[1], {
+    role: "user",
+    content: [
+      { type: "text", text: "latest" },
+      { type: "image_url", image_url: { url: "https://img.example/a.png" } },
+      { type: "text", text: "[工具结果 lookup]\ntool result" },
+    ],
+  });
+  assert.deepEqual(
+    buildLocalMessages([
+      { role: "user", content: "old" },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "new" },
+    ]),
+    [{ role: "user", content: "new" }],
+  );
+  assert.throws(() => buildLocalMessages([]), /messages 不能为空/);
+  assert.throws(
+    () => buildLocalMessages([{ role: "assistant", content: "only" }]),
+    /缺少 user 消息/,
+  );
+  assert.throws(
+    () => buildLocalMessages([{ role: "user", content: "   " }]),
+    /最后一条 user 消息内容为空/,
+  );
+});
+
+test("normalizeContentForLocal 保留图片并兼容常见多模态格式", () => {
+  assert.equal(normalizeContentForLocal("hello"), "hello");
+  assert.equal(
+    normalizeContentForLocal([
+      { type: "text", text: "a" },
+      { type: "input_text", text: "b" },
+    ]),
+    "a\nb",
+  );
+  assert.deepEqual(
+    normalizeContentForLocal([
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "AAA" },
+      },
+      { type: "text", text: "看图" },
+    ]),
+    [
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+      { type: "text", text: "看图" },
+    ],
+  );
+  assert.deepEqual(
+    normalizeContentForLocal([
+      { type: "input_image", image_url: "https://img.example/x.jpg", detail: "high" },
+    ]),
+    [
+      {
+        type: "image_url",
+        image_url: { url: "https://img.example/x.jpg", detail: "high" },
+      },
+    ],
+  );
+});
+
+test("deriveConversationId 对同一会话与首条消息保持稳定", () => {
+  const sessionHash = "0123456789abcdef".repeat(4);
+  assert.equal(
+    deriveConversationId({ sessionHash }),
+    `magpie-s-${sessionHash.slice(0, 32)}`,
+  );
+  assert.equal(
+    deriveConversationId({ requestHeaders: { "x-session-id": "abc" }, accountId: "u1" }),
+    deriveConversationId({ requestHeaders: { "x-session-id": "abc" }, accountId: "u1" }),
+  );
+  const fromMessagesA = deriveConversationId({
+    messages: [{ role: "user", content: "第一问" }],
+    accountId: "u1",
+  });
+  const fromMessagesB = deriveConversationId({
+    messages: [
+      { role: "user", content: "第一问" },
+      { role: "assistant", content: "答" },
+      { role: "user", content: "第二问" },
+    ],
+    accountId: "u1",
+  });
+  assert.equal(fromMessagesA, fromMessagesB);
+  assert.match(fromMessagesA, /^magpie-c-[a-f0-9]{32}$/);
+  const random = deriveConversationId({
+    messages: [{ role: "assistant", content: "no user" }],
+    accountId: "u1",
+  });
+  assert.match(random, /^magpie-r-[a-f0-9]{24}$/);
+});
+
+test("buildLocalChatPayload 与 buildHangyanPayload 构造上游请求", () => {
+  const payload = buildLocalChatPayload({
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    conversationId: "magpie-s-1",
+    stream: true,
+  });
+  assert.deepEqual(payload, {
+    model: "m",
+    conversationId: "magpie-s-1",
+    messages: [{ role: "user", content: "hi" }],
+    stream: true,
+  });
+  const nonStream = buildLocalChatPayload({
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    conversationId: "magpie-s-1",
+    stream: false,
+  });
+  assert.equal("stream" in nonStream, false);
+
+  const route = resolveModelRoute("lingxi-hangyan-ydy-glm-5.4");
+  const hangyan = buildHangyanPayload(
+    {
+      model: "lingxi-hangyan-ydy-glm-5.4",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+      temperature: 0.3,
+      top_p: 0.9,
+      max_tokens: 1024,
+      tools: [{ type: "function", function: { name: "lookup" } }],
+      tool_choice: "auto",
+      unknown_field: "drop",
+    },
+    route,
+  );
+  assert.equal(hangyan.model, "ydy-glm-5.4");
+  assert.equal(hangyan.stream, true);
+  assert.equal(hangyan.temperature, 0.3);
+  assert.equal(hangyan.top_p, 0.9);
+  assert.equal(hangyan.max_tokens, 1024);
+  assert.equal(hangyan.tools.length, 1);
+  assert.equal(hangyan.tool_choice, "auto");
+  assert.equal("unknown_field" in hangyan, false);
+  assert.throws(() => buildHangyanPayload({ messages: [] }, route), /messages 不能为空/);
+});
+
+test("parseSseStream 处理分块、CRLF、注释和多行 data", async () => {
+  const body = streamChunks([
+    "event: message\ndata: {\"a\":",
+    "1}\n\n: comment\n\n",
+    "data: line1\ndata: line2\r\n\r\n",
+    "data: tail",
+  ]);
+  const events = [];
+  for await (const event of parseSseStream(body)) events.push(event);
+  assert.deepEqual(events, [
+    { event: "message", data: '{"a":1}' },
+    { event: "", data: "line1\nline2" },
+    { event: "", data: "tail" },
+  ]);
+});
+
+test("aggregateLocalBlockPayload 聚合数据并拒绝空响应", () => {
+  assert.equal(aggregateLocalBlockPayload(["你", "好"]), "你好");
+  assert.equal(
+    aggregateLocalBlockPayload({ choices: [{ message: { content: "来自 choices" } }] }),
+    "来自 choices",
+  );
+  assert.equal(aggregateLocalBlockPayload({ content: "直接内容" }), "直接内容");
+  assert.throws(
+    () => aggregateLocalBlockPayload([]),
+    (error) => error.code === "EMPTY_RESPONSE" && error.status === 502,
+  );
+  assert.throws(
+    () => aggregateLocalBlockPayload({ code: "QUOTA_EXCEEDED", message: "活动算力余额不足" }),
+    (error) =>
+      error.code === "quota_exceeded" &&
+      error.status === 403 &&
+      error.signIn === "kept",
+  );
+});
+
+test("adaptLocalBlockResponse 转换为标准 chat.completion", async () => {
+  const response = await adaptLocalBlockResponse(
+    jsonResponse({ choices: [{ message: { content: "你好" } }] }),
+    { requestedModel: "aq-gateway-test" },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+  const payload = await response.json();
+  assert.equal(payload.object, "chat.completion");
+  assert.equal(payload.model, "aq-gateway-test");
+  assert.equal(payload.choices[0].message.role, "assistant");
+  assert.equal(payload.choices[0].message.content, "你好");
+  assert.equal(payload.choices[0].finish_reason, "stop");
+  await assert.rejects(
+    () =>
+      adaptLocalBlockResponse(new Response("{bad json", { status: 200 }), {
+        requestedModel: "m",
+      }),
+    (error) => error.code === "INVALID_RESPONSE",
+  );
+  await assert.rejects(
+    () => adaptLocalBlockResponse(jsonResponse({ content: "" }), { requestedModel: "m" }),
+    (error) => error.code === "EMPTY_RESPONSE",
+  );
+});
+
+test("adaptLocalStreamResponse 转换平台 SSE 为 OpenAI 流式响应", async () => {
+  const upstream = sseResponse(
+    'data: {"choices":[{"delta":{"content":"你"}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n' +
+      "data: [DONE]\n\n",
+  );
+  const response = await adaptLocalStreamResponse(upstream, {
+    requestedModel: "aq-gateway-test",
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+  const data = parseSseData(await response.text());
+  assert.equal(data.at(-1), "[DONE]");
+  const chunks = data.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(
+    chunks.map((chunk) => chunk.choices[0].delta.content ?? "").join(""),
+    "你好",
+  );
+  assert.equal(chunks.at(-1).choices[0].finish_reason, "stop");
+  assert.ok(
+    chunks.every(
+      (chunk) =>
+        chunk.object === "chat.completion.chunk" && chunk.model === "aq-gateway-test",
+    ),
+  );
+});
+
+test("adaptLocalStreamResponse 将 JSON 上游响应包装为 SSE", async () => {
+  const response = await adaptLocalStreamResponse(
+    jsonResponse({ content: "快速响应" }),
+    { requestedModel: "m" },
+  );
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const text = await response.text();
+  assert.match(text, /快速响应/);
+  assert.match(text, /"finish_reason":"stop"/);
+  assert.match(text, /data: \[DONE\]/);
+});
+
+test("adaptLocalStreamResponse 对空流和上游错误返回可读错误", async () => {
+  await assert.rejects(
+    () => adaptLocalStreamResponse(sseResponse("data: [DONE]\n\n"), { requestedModel: "m" }),
+    (error) => error.code === "EMPTY_RESPONSE" && error.status === 502,
+  );
+  await assert.rejects(
+    () =>
+      adaptLocalStreamResponse(
+        sseResponse(
+          'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: [DONE]\n\n',
+        ),
+        { requestedModel: "m" },
+      ),
+    (error) => error.code === "EMPTY_RESPONSE",
+  );
+  await assert.rejects(
+    () =>
+      adaptLocalStreamResponse(
+        sseResponse(
+          'data: {"code":"QUOTA_EXCEEDED","message":"活动算力余额不足"}\n\n',
+        ),
+        { requestedModel: "m" },
+      ),
+    (error) =>
+      error.code === "quota_exceeded" &&
+      error.status === 403 &&
+      error.signIn === "kept",
+  );
+});
+
+test("mapLocalChatError 与 readLocalErrorResponse 映射本地聊天错误", async () => {
+  assert.equal(mapLocalChatError("invalid api key", { status: 401 }).code, "LOCAL_KEY_INVALID");
+  const quota = mapLocalChatError("活动算力余额不足", { status: 400 });
+  assert.equal(quota.code, "quota_exceeded");
+  assert.equal(quota.status, 403);
+  assert.equal(quota.signIn, "kept");
+  assert.equal(mapLocalChatError("rate limit", { status: 429 }).code, "rate_limit_exceeded");
+  assert.equal(mapLocalChatError("bad request", { status: 400 }).code, "invalid_request");
+  assert.equal(mapLocalChatError("forbidden", { status: 403 }).code, "permission_error");
+  const upstream = mapLocalChatError("boom", { status: 500 });
+  assert.equal(upstream.code, "PLATFORM_UPSTREAM_ERROR");
+  assert.equal(upstream.status, 502);
+  const fromResponse = await readLocalErrorResponse(
+    jsonResponse({ message: "invalid api key" }, 401),
+  );
+  assert.equal(fromResponse.code, "LOCAL_KEY_INVALID");
+  assert.equal(fromResponse.status, 401);
+  assert.equal(fromResponse.signIn, "kept");
+});
+
+test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", async () => {
+  const plugin = await XiaXiaozhiPlugin({}, { autoStartBackend: false });
+  const cfg = {};
+  await plugin.config(cfg);
+  assert.equal(cfg.provider.xiaxiaozhi.name, "厦小智");
+  assert.equal(cfg.provider.xiaxiaozhi.npm, "@ai-sdk/openai-compatible");
+  assert.equal(cfg.provider.xiaxiaozhi.api, "http://127.0.0.1:18530/v1");
+  assert.equal(Object.keys(cfg.provider.xiaxiaozhi.models).length, 23);
+  assert.equal(
+    cfg.provider.xiaxiaozhi.models["aq-gateway-deepseek-v4-flash_xiamendx"].tool_call,
+    false,
+  );
+  assert.equal(
+    cfg.provider.xiaxiaozhi.models["lingxi-hangyan-ydy-glm-5.4"].tool_call,
+    true,
+  );
+
+  const models = await plugin.provider.models(null);
+  assert.equal(Object.keys(models).length, 23);
+  assert.equal(
+    models["aq-gateway-deepseek-v4-flash_xiamendx"].capabilities.toolcall,
+    false,
+  );
+  assert.equal(
+    models["lingxi-hangyan-ydy-glm-5.4"].capabilities.toolcall,
+    true,
+  );
+  assert.equal(
+    models["lingxi-hangyan-ydy-glm-5.4"].api.url,
+    "http://127.0.0.1:18530/v1",
+  );
+
+  const out = { headers: {} };
+  await plugin["chat.headers"](
+    { model: { providerID: "xiaxiaozhi" }, sessionID: "session-abc" },
+    out,
+  );
+  assert.equal(
+    out.headers[SESSION_ID_HEADER],
+    createHash("sha256").update("session-abc").digest("hex"),
+  );
+  const other = { headers: {} };
+  await plugin["chat.headers"](
+    { model: { providerID: "other" }, sessionID: "session-abc" },
+    other,
+  );
+  assert.deepEqual(other.headers, {});
+  assert.deepEqual(
+    plugin.auth.options.map((item) => item.key),
+    ["auto_start", "debug"],
+  );
+  assert.equal(plugin.auth.methods.length, 2);
+  assert.equal(_internal.PROVIDER, "xiaxiaozhi");
+});
+
+function makeChatHarness() {
+  let hangyanTokenQueue = [];
+  let hangyanChatImpl = null;
+  let createdCounter = 0;
+  const calls = {
+    createKey: [],
+    deleteKey: [],
+    block: [],
+    stream: [],
+    hangyan: [],
+    getHangyanToken: 0,
+    refreshHangyan: 0,
+  };
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    ensureRunning: async () => true,
+    createApiKey: async (credentials, name) => {
+      calls.createKey.push({ credentials, name });
+      createdCounter += 1;
+      return { key: `created-key-${createdCounter}`, id: `created-id-${createdCounter}` };
+    },
+    deleteApiKey: async (_credentials, id) => {
+      calls.deleteKey.push(id);
+      return true;
+    },
+    chatLocalBlock: async (key, payload) => {
+      calls.block.push({ key, payload });
+      return jsonResponse({ choices: [{ message: { content: "平台回复" } }] });
+    },
+    chatLocalStream: async (key, payload) => {
+      calls.stream.push({ key, payload });
+      return sseResponse(
+        'data: {"choices":[{"delta":{"content":"流式"}}]}\n\n' +
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+          "data: [DONE]\n\n",
+      );
+    },
+    getHangyanToken: async () => {
+      calls.getHangyanToken += 1;
+      return (
+        hangyanTokenQueue.shift() || {
+          accessToken: "hy-token-1",
+          accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+          baseUrl: "https://hangyan.example/",
+          chatPath: "/v1/chat/completions",
+          modelsPath: "/v1/models",
+        }
+      );
+    },
+    refreshHangyanToken: async () => {
+      calls.refreshHangyan += 1;
+      return {};
+    },
+    chatHangyan: async (request) => {
+      calls.hangyan.push(request);
+      if (hangyanChatImpl) return hangyanChatImpl(request);
+      return jsonResponse({ id: "hy", choices: [{ message: { content: "杭研回复" } }] });
+    },
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-1",
+    macKey: "mac-1",
+    refreshToken: "refresh-1",
+    expires: Date.now() + 3600000,
+    tenantId: "10",
+    userId: "1001",
+    displayName: "测试用户",
+  });
+  const auth = toAuthSuccess(credentials);
+  const state = {
+    catalog: { models: normalizeCatalog(fallbackCatalog()) },
+    usageCache: new Map(),
+    localKeys: new Map(),
+    hangyanTokens: new Map(),
+  };
+  const runtime = createChatRuntime({
+    backend,
+    options: { localApiKeyName: "Magpie 插件", usageCacheMs: 20000 },
+    state,
+  });
+  async function request(body, headers = {}) {
+    const req = new Request("http://127.0.0.1:18530/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    return runtime.handleFetch(req, undefined, { auth, credentials });
+  }
+  return {
+    backend,
+    credentials,
+    auth,
+    state,
+    runtime,
+    calls,
+    request,
+    setHangyanTokens(tokens) {
+      hangyanTokenQueue = tokens;
+    },
+    setHangyanChat(handler) {
+      hangyanChatImpl = handler;
+    },
+  };
+}
+
+test("createChatRuntime 将平台模型路由到本地聊天并缓存本地令牌", async () => {
+  const harness = makeChatHarness();
+  const sessionHash = "a".repeat(64);
+  const messages = [
+    { role: "system", content: "系统规则" },
+    { role: "user", content: "第一问" },
+    { role: "assistant", content: "第一答" },
+    { role: "user", content: "第二问" },
+  ];
+  const response = await harness.request(
+    {
+      model: "aq-gateway-deepseek-v4-flash_xiamendx",
+      messages,
+      stream: false,
+      tools: [{ type: "function", function: { name: "lookup" } }],
+      temperature: 0.2,
+    },
+    { [SESSION_ID_HEADER]: sessionHash },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+  const payload = await response.json();
+  assert.equal(payload.object, "chat.completion");
+  assert.equal(payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
+  assert.equal(payload.choices[0].message.content, "平台回复");
+  assert.equal(payload.choices[0].finish_reason, "stop");
+  assert.equal(harness.calls.createKey.length, 1);
+  assert.equal(harness.calls.createKey[0].name, "Magpie 插件");
+
+  const sent = harness.calls.block[0];
+  assert.equal(sent.key, "created-key-1");
+  assert.equal(sent.payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
+  assert.equal(sent.payload.conversationId, `magpie-s-${"a".repeat(32)}`);
+  assert.deepEqual(sent.payload.messages, [
+    { role: "system", content: "系统规则" },
+    { role: "user", content: "第二问" },
+  ]);
+  assert.equal("stream" in sent.payload, false);
+  assert.equal("tools" in sent.payload, false);
+  assert.equal("temperature" in sent.payload, false);
+
+  const second = await harness.request(
+    {
+      model: "aq-gateway-deepseek-v4-flash_xiamendx",
+      messages: [
+        { role: "system", content: "系统规则" },
+        { role: "user", content: "第一问" },
+        { role: "assistant", content: "第一答" },
+        { role: "user", content: "第三问" },
+      ],
+    },
+    { [SESSION_ID_HEADER]: sessionHash },
+  );
+  assert.equal(second.status, 200);
+  assert.equal(harness.calls.createKey.length, 1);
+  assert.equal(
+    harness.calls.block[1].payload.conversationId,
+    sent.payload.conversationId,
+  );
+  assert.deepEqual(harness.calls.block[1].payload.messages[1], {
+    role: "user",
+    content: "第三问",
+  });
+
+  const third = await harness.request(
+    {
+      model: "aq-gateway-deepseek-v4-flash_xiamendx",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    { [SESSION_ID_HEADER]: "b".repeat(64) },
+  );
+  assert.equal(third.status, 200);
+  assert.equal(
+    harness.calls.block[2].payload.conversationId,
+    `magpie-s-${"b".repeat(32)}`,
+  );
+  assert.equal(harness.calls.createKey.length, 1);
+});
+
+test("createChatRuntime 平台流式请求返回标准 SSE", async () => {
+  const harness = makeChatHarness();
+  const response = await harness.request(
+    {
+      model: "aq-gateway-deepseek-v4-flash_xiamendx",
+      messages: [{ role: "user", content: "流式测试" }],
+      stream: true,
+    },
+    { [SESSION_ID_HEADER]: "c".repeat(64) },
+  );
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const data = parseSseData(await response.text());
+  assert.equal(data.at(-1), "[DONE]");
+  const chunks = data.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(
+    chunks.map((chunk) => chunk.choices[0].delta.content ?? "").join(""),
+    "流式",
+  );
+  assert.equal(chunks.at(-1).choices[0].finish_reason, "stop");
+  assert.equal(harness.calls.stream.length, 1);
+  assert.equal(harness.calls.stream[0].payload.stream, true);
+});
+
+test("createChatRuntime 在本地令牌 401 时重建令牌并重试一次", async () => {
+  const harness = makeChatHarness();
+  let attempts = 0;
+  harness.backend.chatLocalBlock = async (key, payload) => {
+    attempts += 1;
+    harness.calls.block.push({ key, payload });
+    if (attempts === 1) return jsonResponse({ message: "invalid api key" }, 401);
+    return jsonResponse({ choices: [{ message: { content: "重试成功" } }] });
+  };
+  const response = await harness.request({
+    model: "aq-gateway-deepseek-v4-flash_xiamendx",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.choices[0].message.content, "重试成功");
+  assert.equal(harness.calls.createKey.length, 2);
+  assert.deepEqual(harness.calls.deleteKey, ["created-id-1"]);
+  assert.equal(harness.calls.block[0].key, "created-key-1");
+  assert.equal(harness.calls.block[1].key, "created-key-2");
+});
+
+test("createChatRuntime 直连个人套餐模型并保留工具字段", async () => {
+  const harness = makeChatHarness();
+  const response = await harness.request({
+    model: "xiaxiaozhi/lingxi-hangyan-ydy-glm-5.4",
+    messages: [{ role: "user", content: "你好" }],
+    stream: false,
+    temperature: 0.2,
+    top_p: 0.9,
+    tools: [
+      {
+        type: "function",
+        function: { name: "lookup", parameters: { type: "object" } },
+      },
+    ],
+    tool_choice: "auto",
+    unknown_field: "drop",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+  const payload = await response.json();
+  assert.equal(payload.choices[0].message.content, "杭研回复");
+  assert.equal(harness.calls.hangyan.length, 1);
+  const call = harness.calls.hangyan[0];
+  assert.equal(call.url, "https://hangyan.example/v1/chat/completions");
+  assert.equal(call.token, "hy-token-1");
+  assert.equal(call.body.model, "ydy-glm-5.4");
+  assert.equal(call.body.temperature, 0.2);
+  assert.equal(call.body.top_p, 0.9);
+  assert.equal(call.body.tools.length, 1);
+  assert.equal(call.body.tool_choice, "auto");
+  assert.equal("unknown_field" in call.body, false);
+  assert.equal(harness.calls.block.length, 0);
+  assert.equal(harness.calls.createKey.length, 0);
+});
+
+test("createChatRuntime 在个人套餐 401 时刷新 token 并重试", async () => {
+  const harness = makeChatHarness();
+  harness.setHangyanTokens([
+    {
+      accessToken: "hy-token-1",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "https://hangyan.example",
+      chatPath: "/v1/chat/completions",
+    },
+    {
+      accessToken: "hy-token-2",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "https://hangyan.example",
+      chatPath: "/v1/chat/completions",
+    },
+  ]);
+  let calls = 0;
+  harness.setHangyanChat(async () => {
+    calls += 1;
+    if (calls === 1) return jsonResponse({ message: "token expired" }, 401);
+    return jsonResponse({ choices: [{ message: { content: "刷新后成功" } }] });
+  });
+  const response = await harness.request({
+    model: "lingxi-hangyan-auto-balanced",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.choices[0].message.content, "刷新后成功");
+  assert.equal(harness.calls.refreshHangyan, 1);
+  assert.equal(harness.calls.getHangyanToken, 2);
+  assert.equal(harness.calls.hangyan[0].token, "hy-token-1");
+  assert.equal(harness.calls.hangyan[1].token, "hy-token-2");
+});
+
+test("createChatRuntime 将个人套餐 403 算力豆不足映射为 quota_exceeded", async () => {
+  const harness = makeChatHarness();
+  harness.setHangyanChat(async () =>
+    jsonResponse({ message: "算力豆已用完，请前往购买" }, 403),
+  );
+  const response = await harness.request({
+    model: "lingxi-hangyan-ydy-glm-5.4",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+  const payload = await response.json();
+  assert.equal(payload.error.code, "quota_exceeded");
+  assert.equal(payload.error.type, "quota_exceeded");
+  assert.match(payload.error.message, /算力豆已用完/);
+});

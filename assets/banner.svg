@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="厦小智 × Magpie 插件">
+  <title>厦小智 × Magpie 插件</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#061426"/>
+      <stop offset="0.55" stop-color="#0B223D"/>
+      <stop offset="1" stop-color="#0A3140"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2B95FF"/>
+      <stop offset="1" stop-color="#00C2B2"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="0.12" cy="0.02" r="0.7">
+      <stop offset="0" stop-color="#287BFF" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#287BFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="0.95" cy="0.95" r="0.6">
+      <stop offset="0" stop-color="#00C2B2" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#00C2B2" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#9CCBFF" stroke-opacity="0.055"/>
+    </pattern>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#020914" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="360" fill="url(#bg)"/>
+  <rect width="1280" height="360" fill="url(#grid)"/>
+  <rect width="1280" height="360" fill="url(#glow1)"/>
+  <rect width="1280" height="360" fill="url(#glow2)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="72" y="76" width="94" height="94" rx="26" fill="url(#brand)"/>
+    <g transform="translate(72 76) scale(1.46875)">
+      <path d="M14 41c6-15 11-15 17-5s11 9 19-13" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>
+      <circle cx="45" cy="20" r="3.6" fill="#fff" opacity="0.92"/>
+      <path d="M18 46h20" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" opacity="0.72"/>
+    </g>
+  </g>
+
+  <g font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif">
+    <text x="196" y="95" font-size="13" font-weight="600" letter-spacing="3.2" fill="#6FB7FF">MAGPIE PLUGIN</text>
+    <text x="196" y="152" font-size="54" font-weight="700" fill="#FFFFFF">厦小智 × Magpie</text>
+    <text x="196" y="196" font-size="21" fill="#B7CDE4">把厦小智接入 Magpie 的本地反代插件</text>
+
+    <g font-size="16" fill="#DCEBFF">
+      <rect x="196" y="232" width="172" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.07" stroke="#9CCBFF" stroke-opacity="0.22"/>
+      <circle cx="218" cy="253" r="4" fill="#38BDF8"/>
+      <text x="230" y="259">本机 / 短信登录</text>
+
+      <rect x="380" y="232" width="108" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.07" stroke="#9CCBFF" stroke-opacity="0.22"/>
+      <circle cx="402" cy="253" r="4" fill="#7EE7C7"/>
+      <text x="414" y="259">23+ 模型</text>
+
+      <rect x="500" y="232" width="108" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.07" stroke="#9CCBFF" stroke-opacity="0.22"/>
+      <circle cx="522" cy="253" r="4" fill="#FBBF24"/>
+      <text x="534" y="259">每日签到</text>
+
+      <rect x="620" y="232" width="108" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.07" stroke="#9CCBFF" stroke-opacity="0.22"/>
+      <circle cx="642" cy="253" r="4" fill="#A78BFA"/>
+      <text x="654" y="259">余额显示</text>
+
+      <rect x="740" y="232" width="142" height="42" rx="21" fill="#FFFFFF" fill-opacity="0.07" stroke="#9CCBFF" stroke-opacity="0.22"/>
+      <circle cx="762" cy="253" r="4" fill="#FB7185"/>
+      <text x="774" y="259">流式 / 工具调用</text>
+    </g>
+
+    <text x="196" y="324" font-size="14" fill="#6F91B3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">github.com/Nana7mi0721/xiaxiaozhi</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="900" y="58" width="318" height="244" rx="24" fill="#FFFFFF" fill-opacity="0.06" stroke="#9CCBFF" stroke-opacity="0.18"/>
+    <text x="926" y="94" font-size="11" letter-spacing="2" fill="#7FA7CC" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">PROVIDER</text>
+    <text x="926" y="130" font-size="26" font-weight="700" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">xiaxiaozhi</text>
+    <circle cx="1110" cy="122" r="4.5" fill="#34D399"/>
+    <text x="1122" y="127" font-size="13" fill="#8CEBC8" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif">已连接</text>
+    <line x1="926" y1="154" x2="1192" y2="154" stroke="#9CCBFF" stroke-opacity="0.16"/>
+
+    <g font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif" font-size="14">
+      <text x="926" y="190" fill="#A9C4E0">平台模型</text>
+      <text x="1192" y="190" text-anchor="end" fill="#8BE9FF" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">aq-gateway-*</text>
+      <text x="926" y="224" fill="#A9C4E0">个人套餐</text>
+      <text x="1192" y="224" text-anchor="end" fill="#8BE9FF" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">lingxi-hangyan-*</text>
+      <text x="926" y="258" fill="#A9C4E0">每日福利</text>
+      <text x="1192" y="258" text-anchor="end" fill="#DCEBFF">自动判定互斥</text>
+    </g>
+  </g>
+</svg>

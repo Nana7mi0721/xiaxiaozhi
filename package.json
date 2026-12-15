@@ -1,0 +1,52 @@
+{
+  "name": "magpie-xiaxiaozhi",
+  "version": "0.1.0",
+  "description": "Magpie provider plugin for XiaXiaoZhi (厦小智): local desktop and SMS sign-in, chat models, daily rewards and balance display.",
+  "license": "MIT",
+  "author": "RSen",
+  "homepage": "https://github.com/Nana7mi0721/xiaxiaozhi#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nana7mi0721/xiaxiaozhi.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Nana7mi0721/xiaxiaozhi/issues"
+  },
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src/",
+    "assets/",
+    "icon.svg",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "xiaxiaozhi",
+    "厦小智",
+    "fxz",
+    "openai-compatible"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "厦小智",
+    "summary": {
+      "zh": "厦小智（XiaXiaoZhi）反代插件：支持本机登录态/短信登录、模型对话、每日福利领取与余额显示。",
+      "en": "XiaXiaoZhi provider plugin with local/SMS sign-in, chat models, daily rewards and balance display."
+    },
+    "maxConcurrency": 4,
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMUU4OEU1Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzAwQTlBNSIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjU4IiBoZWlnaHQ9IjU4IiByeD0iMTUiIGZpbGw9InVybCgjZykiLz4KICA8cGF0aCBkPSJNMTQgNDFjNi0xNSAxMS0xNSAxNy01czExIDkgMTktMTMiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI0LjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxjaXJjbGUgY3g9IjQ1IiBjeT0iMjAiIHI9IjMuNiIgZmlsbD0iI2ZmZiIgb3BhY2l0eT0iLjkyIi8+CiAgPHBhdGggZD0iTTE4IDQ2aDIwIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMy4yIiBzdHJva2UtbGluZWNhcD0icm91bmQiIG9wYWNpdHk9Ii43MiIvPgo8L3N2Zz4K"
+  }
+}
