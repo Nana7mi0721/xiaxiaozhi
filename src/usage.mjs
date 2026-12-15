@@ -203,6 +203,9 @@ export async function readUsage({
   const inFlight = state.usageInFlight;
   const existing = inFlight.get(cacheKey);
   if (existing) return waitForPromise(existing, signal);
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
 
   const user =
     credentials.displayName ||

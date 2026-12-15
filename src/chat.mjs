@@ -256,6 +256,9 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
     const inFlight = state.hangyanTokenInFlight;
     const existing = inFlight.get(key);
     if (existing) return waitForPromise(existing, signal);
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
 
     let task;
     task = (async () => {

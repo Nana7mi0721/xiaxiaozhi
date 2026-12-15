@@ -535,7 +535,7 @@ test("ensureLocalKey 首个调用方取消后仍保留单飞锁并让并发请�
   );
 });
 
-test("ensureLocalKey 在 signal 已中止时后台创建失败不触发 unhandledRejection", async () => {
+test("ensureLocalKey 调用方取消后后台创建失败不触发 unhandledRejection", async () => {
   const unhandled = [];
   const onUnhandled = (reason) => {
     unhandled.push(reason);
@@ -564,7 +564,6 @@ test("ensureLocalKey 在 signal 已中止时后台创建失败不触发 unhandle
     });
     const state = { localKeys: new Map(), localKeyInFlight: new Map() };
     const controller = new AbortController();
-    controller.abort();
     const pending = ensureLocalKey(
       backend,
       credentials,
@@ -574,6 +573,7 @@ test("ensureLocalKey 在 signal 已中止时后台创建失败不触发 unhandle
       state,
       { signal: controller.signal },
     );
+    controller.abort();
     await assert.rejects(() => pending, (error) => error?.name === "AbortError");
     rejectCreate(new Error("create failed"));
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -583,4 +583,41 @@ test("ensureLocalKey 在 signal 已中止时后台创建失败不触发 unhandle
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+});
+
+test("ensureLocalKey 在 signal 已中止时不发起后台创建", async () => {
+  let createCalls = 0;
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    createApiKey: async () => {
+      createCalls += 1;
+      return { key: "should-not-be-created", id: "id-x" };
+    },
+    deleteApiKey: async () => true,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-3",
+    macKey: "mac-3",
+    expires: Date.now() + 3600000,
+    userId: "1003",
+    tenantId: "10",
+  });
+  const state = { localKeys: new Map(), localKeyInFlight: new Map() };
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () =>
+      ensureLocalKey(
+        backend,
+        credentials,
+        null,
+        null,
+        { localApiKeyName: "Magpie 插件" },
+        state,
+        { signal: controller.signal },
+      ),
+    (error) => error?.name === "AbortError",
+  );
+  assert.equal(createCalls, 0);
+  assert.equal(state.localKeyInFlight.size, 0);
 });

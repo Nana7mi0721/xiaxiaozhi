@@ -88,6 +88,9 @@ export async function ensureLocalKey(
     applyKeyState(result);
     return result.key;
   }
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   const previousId = String(cached?.id ?? keyState?.id ?? "").trim();
   let creation;
   creation = (async () => {

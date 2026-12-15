@@ -1247,3 +1247,39 @@ test("getHangyanAccess 首个调用方取消后仍保留单飞锁并复用后台
   assert.equal(tokenCalls, 1);
   assert.equal(state.hangyanTokenInFlight.size, 0);
 });
+
+test("getHangyanAccess 在 signal 已中止时不请求后端", async () => {
+  let tokenCalls = 0;
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    getHangyanToken: async () => {
+      tokenCalls += 1;
+      return {
+        accessToken: "should-not-be-used",
+        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        baseUrl: "https://ai.soho.komect.com",
+        chatPath: "/v1/chat/completions",
+      };
+    },
+    refreshHangyanToken: async () => ({}),
+  };
+  const state = {
+    hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
+  };
+  const runtime = createChatRuntime({ backend, options: {}, state });
+  const credentials = normalizeCredentials({
+    accessToken: "access-aborted",
+    macKey: "mac-aborted",
+    expires: Date.now() + 3600000,
+    userId: "1002",
+  });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => runtime.getHangyanAccess(credentials, { signal: controller.signal }),
+    (error) => error?.name === "AbortError",
+  );
+  assert.equal(tokenCalls, 0);
+  assert.equal(state.hangyanTokenInFlight.size, 0);
+});

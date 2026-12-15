@@ -274,11 +274,15 @@ export function createBackendClient({
         lastError = error;
       }
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, 400);
+        let timer = null;
         const onAbort = () => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
         };
+        timer = setTimeout(() => {
+          signal?.removeEventListener?.("abort", onAbort);
+          resolve();
+        }, 400);
         if (signal?.aborted) onAbort();
         else signal?.addEventListener("abort", onAbort, { once: true });
       });

@@ -775,3 +775,48 @@ test("readUsage 首个调用方取消后仍保留单飞锁并复用后台结果"
   assert.equal(summaryCalls, 1);
   assert.equal(state.usageInFlight.size, 0);
 });
+
+test("readUsage 在 signal 已中止时不请求后端", async () => {
+  let backendCalls = 0;
+  const backend = {
+    ensureRunning: async () => {
+      backendCalls += 1;
+      return true;
+    },
+    getActivitySummary: async () => {
+      backendCalls += 1;
+      return { balance: 1 };
+    },
+    getTokenAccount: async () => {
+      backendCalls += 1;
+      return null;
+    },
+    getHangyanBalance: async () => {
+      backendCalls += 1;
+      return null;
+    },
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-aborted",
+    macKey: "mac-aborted",
+    expires: Date.now() + 3600000,
+    userId: "4004",
+    displayName: "中止测试",
+  });
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () =>
+      readUsage({
+        backend,
+        credentials,
+        options: { usageCacheMs: 20000 },
+        state,
+        signal: controller.signal,
+      }),
+    (error) => error?.name === "AbortError",
+  );
+  assert.equal(backendCalls, 0);
+  assert.equal(state.usageInFlight.size, 0);
+});
