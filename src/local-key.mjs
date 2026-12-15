@@ -89,7 +89,8 @@ export async function ensureLocalKey(
     return result.key;
   }
   const previousId = String(cached?.id ?? keyState?.id ?? "").trim();
-  const creation = (async () => {
+  let creation;
+  creation = (async () => {
     let created;
     try {
       created = await backend.createApiKey(credentials, options.localApiKeyName);
@@ -120,13 +121,12 @@ export async function ensureLocalKey(
       void backend.deleteApiKey(credentials, previousId).catch(() => {});
     }
     return next;
-  })();
-  inFlight.set(key, creation);
-  try {
-    const result = await waitForPromise(creation, signal);
-    applyKeyState(result);
-    return result.key;
-  } finally {
+  })().finally(() => {
     if (inFlight.get(key) === creation) inFlight.delete(key);
-  }
+  });
+  inFlight.set(key, creation);
+  creation.catch(() => {});
+  const result = await waitForPromise(creation, signal);
+  applyKeyState(result);
+  return result.key;
 }

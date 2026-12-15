@@ -263,7 +263,7 @@ npm test
 | `src/checkin.mjs` | 每日福利判断、互斥、并发锁与领取 |
 | `src/usage.mjs` | 余额与用量汇总及单位换算 |
 | `src/models.mjs` | 动态模型目录与内置回退模型 |
-| `test/` | 78 项单元与集成测试 |
+| `test/` | 82 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

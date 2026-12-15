@@ -720,3 +720,58 @@ test("readUsage 清理过期条目并限制缓存容量", async () => {
     ),
   );
 });
+
+test("readUsage 首个调用方取消后仍保留单飞锁并复用后台结果", async () => {
+  let releaseSummary;
+  const gate = new Promise((resolve) => {
+    releaseSummary = resolve;
+  });
+  let summaryCalls = 0;
+  let summaryStartedResolve;
+  const summaryStarted = new Promise((resolve) => {
+    summaryStartedResolve = resolve;
+  });
+  const backend = {
+    ensureRunning: async () => true,
+    getActivitySummary: async () => {
+      summaryCalls += 1;
+      summaryStartedResolve();
+      await gate;
+      return { balance: 321 };
+    },
+    getTokenAccount: async () => null,
+    getHangyanBalance: async () => null,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-lock",
+    macKey: "mac-lock",
+    expires: Date.now() + 3600000,
+    userId: "3003",
+    displayName: "锁测试",
+  });
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  const controller = new AbortController();
+  const first = readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+    signal: controller.signal,
+  });
+  const second = readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  controller.abort();
+  await assert.rejects(() => first, (error) => error?.name === "AbortError");
+  await summaryStarted;
+  assert.equal(state.usageInFlight.size, 1);
+  assert.equal(summaryCalls, 1);
+  releaseSummary();
+  const usage = await second;
+  assert.equal(usage.balance, "321 Token");
+  assert.equal(summaryCalls, 1);
+  assert.equal(state.usageInFlight.size, 0);
+});

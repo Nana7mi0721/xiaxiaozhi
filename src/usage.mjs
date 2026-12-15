@@ -218,7 +218,8 @@ export async function readUsage({
     return value;
   };
 
-  const task = (async () => {
+  let task;
+  task = (async () => {
     await backend.ensureRunning();
     const results = await Promise.allSettled([
       backend.getActivitySummary(credentials),
@@ -287,14 +288,12 @@ export async function readUsage({
       );
     }
     return cacheResult(value, options.usageCacheMs);
-  })();
+  })().finally(() => {
+    if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
+  });
   inFlight.set(cacheKey, task);
   task.catch(() => {});
-  try {
-    return await waitForPromise(task, signal);
-  } finally {
-    if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
-  }
+  return waitForPromise(task, signal);
 }
 
 export function createUsageHook({ backend, options, state }) {

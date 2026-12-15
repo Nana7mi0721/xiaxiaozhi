@@ -24,6 +24,7 @@ import {
 } from "../src/credentials.mjs";
 import { resolveOptions } from "../src/options.mjs";
 import { AuthExpiredError, sanitizeMessage } from "../src/errors.mjs";
+import { ensureLocalKey } from "../src/local-key.mjs";
 
 test("createNonce 生成时间戳和 8 位大写十六进制后缀", () => {
   assert.match(createNonce(1700000000123), /^1700000000123:[0-9A-F]{8}$/);
@@ -476,4 +477,110 @@ test("resolveOptions 动态开关随 Magpie 选项实时变化", () => {
   debug = true;
   assert.equal(fixed.autoStartBackend, false);
   assert.equal(fixed.debug, false);
+});
+
+test("ensureLocalKey 首个调用方取消后仍保留单飞锁并让并发请求复用", async () => {
+  let releaseCreate;
+  const gate = new Promise((resolve) => {
+    releaseCreate = resolve;
+  });
+  let createCalls = 0;
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    createApiKey: async () => {
+      createCalls += 1;
+      await gate;
+      return { key: "key-1", id: "id-1" };
+    },
+    deleteApiKey: async () => true,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-1",
+    macKey: "mac-1",
+    expires: Date.now() + 3600000,
+    userId: "1001",
+    tenantId: "10",
+  });
+  const options = { localApiKeyName: "Magpie 插件" };
+  const state = { localKeys: new Map(), localKeyInFlight: new Map() };
+  const controller = new AbortController();
+  const first = ensureLocalKey(
+    backend,
+    credentials,
+    null,
+    null,
+    options,
+    state,
+    { signal: controller.signal },
+  );
+  const second = ensureLocalKey(
+    backend,
+    credentials,
+    null,
+    null,
+    options,
+    state,
+  );
+  controller.abort();
+  await assert.rejects(() => first, (error) => error?.name === "AbortError");
+  assert.equal(state.localKeyInFlight.size, 1);
+  assert.equal(createCalls, 1);
+  releaseCreate();
+  assert.equal(await second, "key-1");
+  assert.equal(createCalls, 1);
+  assert.equal(state.localKeyInFlight.size, 0);
+  assert.equal(
+    state.localKeys.get("1001|http://127.0.0.1:18530").key,
+    "key-1",
+  );
+});
+
+test("ensureLocalKey 在 signal 已中止时后台创建失败不触发 unhandledRejection", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let rejectCreate;
+    const gate = new Promise((_resolve, reject) => {
+      rejectCreate = reject;
+    });
+    let createCalls = 0;
+    const backend = {
+      baseURL: "http://127.0.0.1:18530",
+      createApiKey: async () => {
+        createCalls += 1;
+        await gate;
+      },
+      deleteApiKey: async () => true,
+    };
+    const credentials = normalizeCredentials({
+      accessToken: "access-2",
+      macKey: "mac-2",
+      expires: Date.now() + 3600000,
+      userId: "1002",
+      tenantId: "10",
+    });
+    const state = { localKeys: new Map(), localKeyInFlight: new Map() };
+    const controller = new AbortController();
+    controller.abort();
+    const pending = ensureLocalKey(
+      backend,
+      credentials,
+      null,
+      null,
+      { localApiKeyName: "Magpie 插件" },
+      state,
+      { signal: controller.signal },
+    );
+    await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+    rejectCreate(new Error("create failed"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(createCalls, 1);
+    assert.equal(state.localKeyInFlight.size, 0);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

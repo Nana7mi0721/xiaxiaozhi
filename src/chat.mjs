@@ -257,7 +257,8 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
     const existing = inFlight.get(key);
     if (existing) return waitForPromise(existing, signal);
 
-    const task = (async () => {
+    let task;
+    task = (async () => {
       const current = state.hangyanTokens.get(key);
       const currentNow = Date.now() / 1000;
       if (!forceRefresh && current?.accessToken && current.expiresAtSec > currentNow + 60) {
@@ -317,14 +318,12 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
       };
       state.hangyanTokens.set(key, entry);
       return entry;
-    })();
+    })().finally(() => {
+      if (inFlight.get(key) === task) inFlight.delete(key);
+    });
     inFlight.set(key, task);
     task.catch(() => {});
-    try {
-      return await waitForPromise(task, signal);
-    } finally {
-      if (inFlight.get(key) === task) inFlight.delete(key);
-    }
+    return waitForPromise(task, signal);
   }
 
   async function hangyanErrorFromResponse(response) {

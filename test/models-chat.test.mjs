@@ -1200,3 +1200,50 @@ test("aggregateLocalBlockPayload 与适配层保留 reasoning 内容", async () 
   );
   assert.equal(deltas.find((delta) => delta.content)?.content, "答案");
 });
+
+test("getHangyanAccess 首个调用方取消后仍保留单飞锁并复用后台结果", async () => {
+  let releaseToken;
+  const gate = new Promise((resolve) => {
+    releaseToken = resolve;
+  });
+  let tokenCalls = 0;
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    getHangyanToken: async () => {
+      tokenCalls += 1;
+      await gate;
+      return {
+        accessToken: "hy-token-shared",
+        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        baseUrl: "https://ai.soho.komect.com",
+        chatPath: "/v1/chat/completions",
+      };
+    },
+    refreshHangyanToken: async () => ({}),
+  };
+  const state = {
+    hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
+  };
+  const runtime = createChatRuntime({ backend, options: {}, state });
+  const credentials = normalizeCredentials({
+    accessToken: "access-1",
+    macKey: "mac-1",
+    expires: Date.now() + 3600000,
+    userId: "1001",
+  });
+  const controller = new AbortController();
+  const first = runtime.getHangyanAccess(credentials, {
+    signal: controller.signal,
+  });
+  const second = runtime.getHangyanAccess(credentials, {});
+  controller.abort();
+  await assert.rejects(() => first, (error) => error?.name === "AbortError");
+  assert.equal(state.hangyanTokenInFlight.size, 1);
+  assert.equal(tokenCalls, 1);
+  releaseToken();
+  const token = await second;
+  assert.equal(token.accessToken, "hy-token-shared");
+  assert.equal(tokenCalls, 1);
+  assert.equal(state.hangyanTokenInFlight.size, 0);
+});
