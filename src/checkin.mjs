@@ -25,6 +25,14 @@ export function nextMidnightShanghai(nowMs = Date.now()) {
   return new Date(nextDayStart - CST_OFFSET_MS).toISOString();
 }
 
+export function shanghaiDateKey(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + CST_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
 export function parseBeijingTime(value) {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -304,7 +312,7 @@ export function createCheckinHook({ backend, state }) {
           };
         }
         const giftType = evaluation.action;
-        const idempotencyKey = `${credentials.uid || credentials.ownerUserId || "user"}-${giftType}-${now}`;
+        const idempotencyKey = `${credentials.uid || credentials.ownerUserId || "user"}-${giftType}-${shanghaiDateKey(now)}`;
         let result;
         try {
           result = await backend.receiveActivityGift(

@@ -21,7 +21,7 @@
 
 厦小智 Magpie 插件通过本机厦小智桌面客户端的本地服务，把厦小智的模型与账号能力接入 Magpie：复用现有登录态或使用短信验证码登录，在 Magpie 中直接选择模型对话，并查看活动算力余额、月度 Token 额度与个人套餐算力豆，一键领取每日福利。
 
-插件只监听或连接本机回环地址，登录凭据保存在 Magpie 自己的数据目录中，不修改厦小智客户端数据库，也不会把凭据发送到第三方。
+插件默认只监听或连接本机回环地址，登录凭据保存在 Magpie 自己的数据目录中，不修改厦小智客户端数据库，也不会把凭据发送到第三方。
 
 ## 🧩 功能特性
 
@@ -148,6 +148,7 @@ magpie plugin options xiaxiaozhi '{"auto_start": true, "debug": false}'
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `backendURL` | `http://127.0.0.1:18530` | 厦小智本地服务地址 |
+| `allowRemoteBackend` | `false` | 默认仅允许 `127.0.0.1`、`localhost`、`::1`；设为 `true` 才允许远程 `backendURL` |
 | `desktopPath` | `D:\Program\fxz-desktop-xiaxiaozhi` | 厦小智客户端安装目录；也支持环境变量 `FXZ_DESKTOP_PATH`、`XIAXIAOZHI_HOME` |
 | `autoStartBackend` | `true` | 是否自动启动本地后端 |
 | `networkProfile` | `school` | 登录时使用的网络配置标识 |
@@ -160,6 +161,7 @@ magpie plugin options xiaxiaozhi '{"auto_start": true, "debug": false}'
 ```json
 {
   "backendURL": "http://127.0.0.1:18530",
+  "allowRemoteBackend": false,
   "desktopPath": "D:\\Program\\fxz-desktop-xiaxiaozhi",
   "autoStartBackend": true,
   "networkProfile": "school",
@@ -188,7 +190,9 @@ flowchart LR
 ## 🔒 安全与隐私
 
 - 登录凭据仅保存在本机 Magpie 数据目录的 `plugin-auth.json`。
-- 手机号使用 RSA 公钥加密后再提交给本地服务。
+- 手机号使用 RSA 公钥加密后再提交给本地服务，错误信息中的 11 位手机号也会脱敏。
+- 本地服务地址默认仅允许回环主机；除非显式配置 `allowRemoteBackend: true`，否则远程 `backendURL` 会回退到默认回环地址。
+- 杭研个人套餐网关固定为同源 HTTPS 地址（默认 `https://ai.soho.komect.com`），并拒绝绝对 URL 或跨域路径注入。
 - 本地接口请求使用 `HMAC-SHA256` MAC 签名，包含随机 nonce 与完整请求路径。
 - 登录页只监听 `127.0.0.1`，并校验随机状态头。
 - 日志只记录脱敏信息，不记录令牌、密钥、手机号或验证码。
@@ -259,7 +263,7 @@ npm test
 | `src/checkin.mjs` | 每日福利判断、互斥、并发锁与领取 |
 | `src/usage.mjs` | 余额与用量汇总及单位换算 |
 | `src/models.mjs` | 动态模型目录与内置回退模型 |
-| `test/` | 58 项单元与集成测试 |
+| `test/` | 78 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

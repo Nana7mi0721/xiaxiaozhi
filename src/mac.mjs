@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { DEFAULT_NETWORK_PROFILE } from "./constants.mjs";
+import { normalizeExpiryMs } from "./credentials.mjs";
 import {
-  ApiError,
   AuthExpiredError,
   BackendUnavailableError,
   isAbortError,
@@ -67,12 +67,15 @@ export function applyMacHeaders({
   out.set("x-fxz-auth-access-token", auth.accessToken);
   out.set("x-fxz-auth-mac-key", auth.macKey);
   if (auth.refreshToken) out.set("x-fxz-auth-refresh-token", auth.refreshToken);
-  const expiresAt =
-    auth.expiresAt ||
-    (Number.isFinite(Number(auth.expires)) && Number(auth.expires) > 0
-      ? new Date(Number(auth.expires)).toISOString()
-      : "");
-  if (expiresAt) out.set("x-fxz-auth-expires-at", String(expiresAt));
+  const expiresMs =
+    normalizeExpiryMs(auth.expiresAt) ??
+    normalizeExpiryMs(auth.expiresMs ?? auth.expires);
+  const expiresIso = expiresMs
+    ? new Date(expiresMs).toISOString()
+    : typeof auth.expiresAt === "string"
+      ? auth.expiresAt.trim()
+      : "";
+  if (expiresIso) out.set("x-fxz-auth-expires-at", expiresIso);
   if (auth.authMode) out.set("x-fxz-auth-mode", String(auth.authMode));
   if (auth.phoneCipher) {
     out.set("x-fxz-auth-phone-cipher", String(auth.phoneCipher));
@@ -108,15 +111,14 @@ export async function macRequest({
   } catch {
     throw new BackendUnavailableError("厦小智本地服务地址无效，请检查插件选项 backendURL。");
   }
+  const baseHeaders = new Headers(headers ?? {});
   let requestBody;
   if (body !== undefined && body !== null) {
     if (typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer) {
       requestBody = body;
     } else {
       requestBody = JSON.stringify(body);
-      if (!headers || !(headers instanceof Headers ? headers.has("content-type") : "content-type" in headers)) {
-        headers = { ...(headers ?? {}), "content-type": "application/json" };
-      }
+      if (!baseHeaders.has("content-type")) baseHeaders.set("content-type", "application/json");
     }
   }
   const requestHeaders = applyMacHeaders({
@@ -125,7 +127,7 @@ export async function macRequest({
     url,
     accept,
     networkProfile,
-    headers,
+    headers: baseHeaders,
   });
   const timed = withTimeout(signal, timeoutMs);
   try {
@@ -177,11 +179,5 @@ export async function macJson({
     } catch {}
     throw new AuthExpiredError();
   }
-  try {
-    return await parseJsonResponse(response, { authMode: true });
-  } catch (error) {
-    if (error instanceof AuthExpiredError) throw error;
-    if (error instanceof ApiError) throw error;
-    throw error;
-  }
+  return parseJsonResponse(response, { authMode: true });
 }

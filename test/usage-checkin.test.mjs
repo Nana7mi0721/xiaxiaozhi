@@ -4,6 +4,7 @@ import {
   buildUsage,
   createUsageHook,
   formatNumber,
+  readUsage,
 } from "../src/usage.mjs";
 import {
   createCheckinHook,
@@ -11,6 +12,7 @@ import {
   mapGrantReason,
   nextMidnightShanghai,
   parseBeijingTime,
+  shanghaiDateKey,
 } from "../src/checkin.mjs";
 import { normalizeCredentials, toAuthSuccess } from "../src/credentials.mjs";
 import {
@@ -479,9 +481,36 @@ test("checkin hook 领取福利、清理余额缓存并返回至次日零点", a
   assert.ok(Date.parse(result.until) > Date.now());
   assert.equal(backend.calls.receive, 1);
   assert.equal(backend.calls.receivedPayload.giftType, "DAILY");
-  assert.match(backend.calls.receivedPayload.idempotencyKey, /^1001-DAILY-\d+$/);
+  assert.match(backend.calls.receivedPayload.idempotencyKey, /^1001-DAILY-\d{8}$/);
   assert.equal(state.usageCache.has("厦小智-1001|fp1"), false);
   assert.equal(state.usageCache.has("厦小智-2002|fp2"), true);
+});
+
+test("shanghaiDateKey 按北京时间自然日生成签到幂等键", () => {
+  assert.equal(shanghaiDateKey(Date.parse("2026-12-15T15:59:59Z")), "20261215");
+  assert.equal(shanghaiDateKey(Date.parse("2026-12-15T16:00:00Z")), "20261216");
+  assert.equal(shanghaiDateKey(Date.parse("2026-12-15T03:00:00Z")), "20261215");
+});
+
+test("checkin hook 同一自然日使用稳定的幂等键", async () => {
+  const { auth } = makeAuth("1001");
+  const first = makeCheckinBackend();
+  const second = makeCheckinBackend();
+  const firstHook = createCheckinHook({
+    backend: first,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  const secondHook = createCheckinHook({
+    backend: second,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  await firstHook(async () => auth);
+  await secondHook(async () => auth);
+  assert.match(first.calls.receivedPayload.idempotencyKey, /^1001-DAILY-\d{8}$/);
+  assert.equal(
+    first.calls.receivedPayload.idempotencyKey,
+    second.calls.receivedPayload.idempotencyKey,
+  );
 });
 
 test("checkin hook 将已领取响应与错误映射为 done", async () => {
@@ -607,4 +636,87 @@ test("checkin hook 在不可领取、登录失效、服务不可用和未登录�
   assert.equal(noAuth.outcome, "failed");
   assert.equal(noAuth.signIn, "expired");
   assert.match(noAuth.message, /未登录或登录已失效/);
+});
+
+test("readUsage 并发请求按 cacheKey 去重", async () => {
+  let summaryCalls = 0;
+  let tokenCalls = 0;
+  let hangyanCalls = 0;
+  const backend = {
+    ensureRunning: async () => true,
+    getActivitySummary: async () => {
+      summaryCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return { balance: 500 };
+    },
+    getTokenAccount: async () => {
+      tokenCalls += 1;
+      return null;
+    },
+    getHangyanBalance: async () => {
+      hangyanCalls += 1;
+      return null;
+    },
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-dedupe",
+    macKey: "mac-dedupe",
+    expires: Date.now() + 3600000,
+    userId: "1001",
+    displayName: "测试用户",
+  });
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  const results = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      readUsage({
+        backend,
+        credentials,
+        options: { usageCacheMs: 20000 },
+        state,
+      }),
+    ),
+  );
+  assert.equal(summaryCalls, 1);
+  assert.equal(tokenCalls, 1);
+  assert.equal(hangyanCalls, 1);
+  assert.ok(results.every((result) => result.balance === "500 Token"));
+});
+
+test("readUsage 清理过期条目并限制缓存容量", async () => {
+  const backend = {
+    ensureRunning: async () => true,
+    getActivitySummary: async () => ({ balance: 100 }),
+    getTokenAccount: async () => null,
+    getHangyanBalance: async () => null,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-cap",
+    macKey: "mac-cap",
+    expires: Date.now() + 3600000,
+    userId: "2002",
+    displayName: "缓存用户",
+  });
+  const now = Date.now();
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  for (let index = 0; index < 70; index += 1) {
+    state.usageCache.set(`other-${index}|fp`, {
+      at: now,
+      ttl: 60000,
+      value: { balance: `${index} Token`, windows: [] },
+    });
+  }
+  state.usageCache.set("stale|fp", { at: now - 120000, ttl: 1000, value: {} });
+  await readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  assert.equal(state.usageCache.has("stale|fp"), false);
+  assert.equal(state.usageCache.size, 64);
+  assert.ok(
+    [...state.usageCache.values()].some(
+      (entry) => entry.value.balance === "100 Token",
+    ),
+  );
 });

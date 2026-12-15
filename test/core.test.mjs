@@ -23,7 +23,7 @@ import {
   toAuthSuccess,
 } from "../src/credentials.mjs";
 import { resolveOptions } from "../src/options.mjs";
-import { AuthExpiredError } from "../src/errors.mjs";
+import { AuthExpiredError, sanitizeMessage } from "../src/errors.mjs";
 
 test("createNonce 生成时间戳和 8 位大写十六进制后缀", () => {
   assert.match(createNonce(1700000000123), /^1700000000123:[0-9A-F]{8}$/);
@@ -130,6 +130,54 @@ test("macRequest 拼接 query 并发送 JSON 请求体", async () => {
   assert.equal(captured.init.body, JSON.stringify({ hello: "world" }));
   assert.equal(captured.init.headers.get("content-type"), "application/json");
   assert.match(captured.init.headers.get("authorization"), /^MAC id="access-token"/);
+});
+
+test("macRequest 归一化 Headers 实例并保留自定义头与 content-type", async () => {
+  let captured = null;
+  await macRequest({
+    fetchImpl: async (url, init) => {
+      captured = { url, init };
+      return new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    baseURL: "http://127.0.0.1:18530",
+    auth: { accessToken: "access-token", macKey: "secret-mac-key", tenantId: "10" },
+    path: "/api/proxy/test",
+    method: "POST",
+    headers: new Headers({ "X-Custom": "1" }),
+    body: { ok: true },
+    timeoutMs: 1000,
+  });
+  assert.equal(captured.init.headers.get("x-custom"), "1");
+  assert.equal(captured.init.headers.get("content-type"), "application/json");
+
+  let capturedExplicit = null;
+  await macRequest({
+    fetchImpl: async (url, init) => {
+      capturedExplicit = { url, init };
+      return new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    baseURL: "http://127.0.0.1:18530",
+    auth: { accessToken: "access-token", macKey: "secret-mac-key", tenantId: "10" },
+    path: "/api/proxy/test",
+    method: "POST",
+    headers: new Headers({
+      "Content-Type": "application/problem+json",
+      "X-Other": "2",
+    }),
+    body: { ok: true },
+    timeoutMs: 1000,
+  });
+  assert.equal(
+    capturedExplicit.init.headers.get("content-type"),
+    "application/problem+json",
+  );
+  assert.equal(capturedExplicit.init.headers.get("x-other"), "2");
 });
 
 test("validatePhone 校验中国大陆手机号", () => {
@@ -314,6 +362,24 @@ test("credentialsFromAuth 与 requireCredentials 校验完整性", () => {
   assert.equal(credentialFingerprint({}), "anonymous");
 });
 
+test("credentialsFromAuth 将秒级 expires 归一化为毫秒", () => {
+  const credentials = credentialsFromAuth({
+    access: "access-token",
+    macKey: "mac-key",
+    expires: 1800000000,
+  });
+  assert.equal(credentials.expires, 1800000000000);
+  assert.equal(credentials.expiresAt, new Date(1800000000000).toISOString());
+  assert.equal(isCompleteCredentials(credentials), true);
+});
+
+test("sanitizeMessage 脱敏手机号与 Bearer 凭据", () => {
+  const masked = sanitizeMessage("登录失败 手机号 13800138000 Bearer secret-token");
+  assert.equal(masked.includes("13800138000"), false);
+  assert.match(masked, /138\*\*\*\*8000/);
+  assert.match(masked, /Bearer \*\*\*/);
+});
+
 test("resolveOptions 应用默认值、选项覆盖和 Magpie 动态开关", () => {
   const defaults = resolveOptions({}, {});
   assert.equal(defaults.backendURL, "http://127.0.0.1:18530");
@@ -360,4 +426,54 @@ test("resolveOptions 应用默认值、选项覆盖和 Magpie 动态开关", () 
   assert.equal(invalid.backendURL, "http://127.0.0.1:18530");
   assert.equal(invalid.usageCacheMs, 20000);
   assert.equal(invalid.requestTimeoutMs, 120000);
+
+  assert.equal(
+    resolveOptions({}, { backendURL: "http://localhost:9999" }).backendURL,
+    "http://localhost:9999",
+  );
+  assert.equal(
+    resolveOptions({}, { backendURL: "http://[::1]:18530" }).backendURL,
+    "http://[::1]:18530",
+  );
+  assert.equal(
+    resolveOptions({}, { backendURL: "http://evil.example:18530" }).backendURL,
+    "http://127.0.0.1:18530",
+  );
+  assert.equal(
+    resolveOptions({}, {
+      backendURL: "http://evil.example:18530",
+      allowRemoteBackend: true,
+    }).backendURL,
+    "http://evil.example:18530",
+  );
+});
+
+test("resolveOptions 动态开关随 Magpie 选项实时变化", () => {
+  let autoStart = false;
+  let debug = false;
+  const input = {
+    magpie: {
+      option(_provider, key) {
+        if (key === "auto_start") return autoStart;
+        if (key === "debug") return debug;
+        return undefined;
+      },
+    },
+  };
+  const options = resolveOptions(input, {});
+  assert.equal(options.autoStartBackend, false);
+  assert.equal(options.debug, false);
+  autoStart = true;
+  debug = true;
+  assert.equal(options.autoStartBackend, true);
+  assert.equal(options.debug, true);
+
+  const fixed = resolveOptions(input, {
+    autoStartBackend: false,
+    debug: false,
+  });
+  autoStart = true;
+  debug = true;
+  assert.equal(fixed.autoStartBackend, false);
+  assert.equal(fixed.debug, false);
 });

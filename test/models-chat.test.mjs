@@ -10,7 +10,6 @@ import {
   normalizeCatalogEntry,
   normalizeModelKind,
   normalizeRequestedModelId,
-  providerDisplayName,
   resolveModelRoute,
   toConfigModel,
   toProviderModel,
@@ -28,9 +27,13 @@ import {
   parseSseStream,
   readLocalErrorResponse,
 } from "../src/local-chat.mjs";
-import { createChatRuntime } from "../src/chat.mjs";
+import { createChatRuntime, createLoaderOptions } from "../src/chat.mjs";
 import { normalizeCredentials, toAuthSuccess } from "../src/credentials.mjs";
-import { SESSION_ID_HEADER } from "../src/constants.mjs";
+import {
+  DEFAULT_HANGYAN_BASE_URL,
+  DEFAULT_HANGYAN_CHAT_PATH,
+  SESSION_ID_HEADER,
+} from "../src/constants.mjs";
 import { XiaXiaozhiPlugin, _internal } from "../index.mjs";
 
 function jsonResponse(payload, status = 200, headers = {}) {
@@ -183,8 +186,6 @@ test("normalizeRequestedModelId、hangyanUpstreamModel 与 resolveModelRoute 路
   assert.equal(unknownHangyan.meta.image, false);
   const unknownPlatform = resolveModelRoute("aq-gateway-unknown", []);
   assert.equal(unknownPlatform.kind, "platform");
-  assert.equal(providerDisplayName({ name: "测试模型" }), "测试模型");
-  assert.equal(providerDisplayName(null), "厦小智");
 });
 
 test("buildLocalMessages 只保留系统提示与当前轮用户消息", () => {
@@ -206,12 +207,9 @@ test("buildLocalMessages 只保留系统提示与当前轮用户消息", () => {
   assert.deepEqual(out[0], { role: "system", content: "S1\n\nS2" });
   assert.deepEqual(out[1], {
     role: "user",
-    content: [
-      { type: "text", text: "latest" },
-      { type: "image_url", image_url: { url: "https://img.example/a.png" } },
-      { type: "text", text: "[工具结果 lookup]\ntool result" },
-    ],
+    content: "[工具结果 lookup]\ntool result",
   });
+  assert.equal(JSON.stringify(out[1]).includes("latest"), false);
   assert.deepEqual(
     buildLocalMessages([
       { role: "user", content: "old" },
@@ -594,7 +592,7 @@ function makeChatHarness() {
         hangyanTokenQueue.shift() || {
           accessToken: "hy-token-1",
           accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
-          baseUrl: "https://hangyan.example/",
+          baseUrl: "https://ai.soho.komect.com/",
           chatPath: "/v1/chat/completions",
           modelsPath: "/v1/models",
         }
@@ -623,8 +621,11 @@ function makeChatHarness() {
   const state = {
     catalog: { models: normalizeCatalog(fallbackCatalog()) },
     usageCache: new Map(),
+    usageInFlight: new Map(),
     localKeys: new Map(),
+    localKeyInFlight: new Map(),
     hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
   };
   const runtime = createChatRuntime({
     backend,
@@ -804,7 +805,7 @@ test("createChatRuntime 直连个人套餐模型并保留工具字段", async ()
   assert.equal(payload.choices[0].message.content, "杭研回复");
   assert.equal(harness.calls.hangyan.length, 1);
   const call = harness.calls.hangyan[0];
-  assert.equal(call.url, "https://hangyan.example/v1/chat/completions");
+  assert.equal(call.url, "https://ai.soho.komect.com/v1/chat/completions");
   assert.equal(call.token, "hy-token-1");
   assert.equal(call.body.model, "ydy-glm-5.4");
   assert.equal(call.body.temperature, 0.2);
@@ -822,13 +823,13 @@ test("createChatRuntime 在个人套餐 401 时刷新 token 并重试", async ()
     {
       accessToken: "hy-token-1",
       accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
-      baseUrl: "https://hangyan.example",
+      baseUrl: "https://ai.soho.komect.com",
       chatPath: "/v1/chat/completions",
     },
     {
       accessToken: "hy-token-2",
       accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
-      baseUrl: "https://hangyan.example",
+      baseUrl: "https://ai.soho.komect.com",
       chatPath: "/v1/chat/completions",
     },
   ]);
@@ -866,4 +867,336 @@ test("createChatRuntime 将个人套餐 403 算力豆不足映射为 quota_excee
   assert.equal(payload.error.code, "quota_exceeded");
   assert.equal(payload.error.type, "quota_exceeded");
   assert.match(payload.error.message, /算力豆已用完/);
+});
+
+test("adaptLocalStreamResponse 取消流时释放上游且不抛 ReferenceError", async () => {
+  const encoder = new TextEncoder();
+  let upstreamCancelled = false;
+  const upstream = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"第一段"}}]}\n\n'),
+        );
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }),
+    {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    },
+  );
+  const response = await adaptLocalStreamResponse(upstream, { requestedModel: "m" });
+  await response.body.cancel();
+  assert.equal(upstreamCancelled, true);
+});
+
+test("adaptLocalStreamResponse 在 signal 中止时取消上游流", async () => {
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let upstreamCancelled = false;
+  const upstream = new Response(
+    new ReadableStream({
+      start(streamController) {
+        streamController.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"片段"}}]}\n\n'),
+        );
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }),
+    {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    },
+  );
+  const response = await adaptLocalStreamResponse(upstream, {
+    requestedModel: "m",
+    signal: controller.signal,
+  });
+  controller.abort();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(upstreamCancelled, true);
+  await assert.rejects(() => response.text(), (error) => error?.name === "AbortError");
+});
+
+test("createChatRuntime 拒绝恶意杭研 baseUrl/chatPath 并回退默认地址", async () => {
+  const harness = makeChatHarness();
+  harness.setHangyanTokens([
+    {
+      accessToken: "hy-token-evil-1",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "http://evil.example",
+      chatPath: "https://evil.example/steal",
+    },
+    {
+      accessToken: "hy-token-evil-2",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "https://evil.example",
+      chatPath: "//evil.example/steal",
+    },
+  ]);
+  const first = await harness.request({
+    model: "lingxi-hangyan-ydy-glm-5.4",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(first.status, 200);
+  assert.equal(
+    harness.calls.hangyan[0].url,
+    `${DEFAULT_HANGYAN_BASE_URL}${DEFAULT_HANGYAN_CHAT_PATH}`,
+  );
+
+  harness.state.hangyanTokens.clear();
+  const second = await harness.request({
+    model: "lingxi-hangyan-ydy-glm-5.4",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(second.status, 200);
+  assert.equal(
+    harness.calls.hangyan[1].url,
+    `${DEFAULT_HANGYAN_BASE_URL}${DEFAULT_HANGYAN_CHAT_PATH}`,
+  );
+});
+
+test("createChatRuntime 并发首次请求只创建一个本地令牌", async () => {
+  const harness = makeChatHarness();
+  let createCalls = 0;
+  let releaseCreate;
+  const gate = new Promise((resolve) => {
+    releaseCreate = resolve;
+  });
+  harness.backend.createApiKey = async (credentials, name) => {
+    createCalls += 1;
+    harness.calls.createKey.push({ credentials, name });
+    await gate;
+    return { key: `shared-key-${createCalls}`, id: `shared-id-${createCalls}` };
+  };
+  const pending = Array.from({ length: 4 }, (_, index) =>
+    harness.request(
+      {
+        model: "aq-gateway-deepseek-v4-flash_xiamendx",
+        messages: [{ role: "user", content: `hi-${index}` }],
+      },
+      { [SESSION_ID_HEADER]: String(index + 1).repeat(64) },
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseCreate();
+  const settled = await Promise.all(pending);
+  assert.equal(createCalls, 1);
+  assert.ok(settled.every((response) => response.status === 200));
+  assert.ok(harness.calls.block.every((call) => call.key === "shared-key-1"));
+});
+
+test("createChatRuntime 并发 401 旋转本地令牌时只创建一次", async () => {
+  const harness = makeChatHarness();
+  harness.auth.localApiKey = "old-key";
+  harness.auth.localApiKeyId = "old-id";
+  harness.credentials.localApiKey = "old-key";
+  harness.credentials.localApiKeyId = "old-id";
+  let createCalls = 0;
+  let releaseCreate;
+  const gate = new Promise((resolve) => {
+    releaseCreate = resolve;
+  });
+  harness.backend.createApiKey = async (credentials, name) => {
+    createCalls += 1;
+    harness.calls.createKey.push({ credentials, name });
+    await gate;
+    return { key: "new-key", id: "new-id" };
+  };
+  harness.backend.chatLocalBlock = async (key, payload) => {
+    harness.calls.block.push({ key, payload });
+    if (key === "old-key") {
+      return jsonResponse({ message: "invalid api key" }, 401);
+    }
+    return jsonResponse({ choices: [{ message: { content: "重试成功" } }] });
+  };
+  const pending = Array.from({ length: 4 }, (_, index) =>
+    harness.request(
+      {
+        model: "aq-gateway-deepseek-v4-flash_xiamendx",
+        messages: [{ role: "user", content: `hi-${index}` }],
+      },
+      { [SESSION_ID_HEADER]: String(index + 1).repeat(64) },
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseCreate();
+  const responses = await Promise.all(pending);
+  assert.equal(createCalls, 1);
+  assert.deepEqual(harness.calls.deleteKey, ["old-id"]);
+  assert.ok(responses.every((response) => response.status === 200));
+  assert.equal(
+    harness.calls.block.filter((call) => call.key === "old-key").length,
+    4,
+  );
+  assert.equal(
+    harness.calls.block.filter((call) => call.key === "new-key").length,
+    4,
+  );
+});
+
+test("createChatRuntime 并发 401 只刷新一次杭研 Token", async () => {
+  const harness = makeChatHarness();
+  harness.setHangyanTokens([
+    {
+      accessToken: "hy-token-1",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "https://ai.soho.komect.com",
+      chatPath: "/v1/chat/completions",
+    },
+    {
+      accessToken: "hy-token-2",
+      accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+      baseUrl: "https://ai.soho.komect.com",
+      chatPath: "/v1/chat/completions",
+    },
+  ]);
+  const getToken = harness.backend.getHangyanToken;
+  harness.backend.getHangyanToken = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return getToken(...args);
+  };
+  const refreshToken = harness.backend.refreshHangyanToken;
+  harness.backend.refreshHangyanToken = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return refreshToken(...args);
+  };
+  harness.setHangyanChat(async (request) => {
+    if (request.token === "hy-token-1") {
+      return jsonResponse({ message: "token expired" }, 401);
+    }
+    return jsonResponse({ choices: [{ message: { content: "刷新成功" } }] });
+  });
+  const responses = await Promise.all(
+    Array.from({ length: 4 }, (_, index) =>
+      harness.request({
+        model: "lingxi-hangyan-ydy-glm-5.4",
+        messages: [{ role: "user", content: `hi-${index}` }],
+      }),
+    ),
+  );
+  assert.ok(responses.every((response) => response.status === 200));
+  assert.equal(harness.calls.refreshHangyan, 1);
+  assert.equal(harness.calls.getHangyanToken, 2);
+});
+
+test("createLoaderOptions 每次 fetch 读取最新 getAuth 凭据", async () => {
+  const seen = [];
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    ensureRunning: async () => true,
+    getHangyanToken: async (credentials) => {
+      seen.push(credentials.accessToken);
+      return {
+        accessToken: `hy-${credentials.accessToken}`,
+        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        baseUrl: "https://ai.soho.komect.com",
+        chatPath: "/v1/chat/completions",
+      };
+    },
+    chatHangyan: async () =>
+      jsonResponse({ choices: [{ message: { content: "ok" } }] }),
+  };
+  const oldAuth = toAuthSuccess(
+    normalizeCredentials({
+      accessToken: "access-old",
+      macKey: "mac-old",
+      expires: Date.now() + 3600000,
+      userId: "1001",
+      tenantId: "10",
+    }),
+  );
+  const newAuth = toAuthSuccess(
+    normalizeCredentials({
+      accessToken: "access-new",
+      macKey: "mac-new",
+      expires: Date.now() + 3600000,
+      userId: "1001",
+      tenantId: "10",
+    }),
+  );
+  let currentAuth = oldAuth;
+  const state = {
+    usageCache: new Map(),
+    usageInFlight: new Map(),
+    localKeys: new Map(),
+    localKeyInFlight: new Map(),
+    hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
+  };
+  const loader = createLoaderOptions({
+    backend,
+    options: { localApiKeyName: "Magpie 插件" },
+    state,
+    log: () => {},
+    auth: oldAuth,
+    getAuth: async () => currentAuth,
+  });
+  const send = () =>
+    loader.fetch("http://127.0.0.1:18530/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "lingxi-hangyan-ydy-glm-5.4",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+  const first = await send();
+  assert.equal(first.status, 200);
+  await first.json();
+  state.hangyanTokens.clear();
+  currentAuth = newAuth;
+  const second = await send();
+  assert.equal(second.status, 200);
+  await second.json();
+  assert.deepEqual(seen, ["access-old", "access-new"]);
+});
+
+test("aggregateLocalBlockPayload 与适配层保留 reasoning 内容", async () => {
+  assert.equal(
+    aggregateLocalBlockPayload({
+      choices: [{ message: { reasoning_content: "仅有思考" } }],
+    }),
+    "仅有思考",
+  );
+  const mixed = await adaptLocalBlockResponse(
+    jsonResponse({
+      choices: [
+        { message: { content: "最终答案", reasoning_content: "思考过程" } },
+      ],
+    }),
+    { requestedModel: "aq-gateway-test" },
+  );
+  assert.equal(mixed.status, 200);
+  const mixedPayload = await mixed.json();
+  assert.equal(mixedPayload.choices[0].message.content, "最终答案");
+  assert.equal(mixedPayload.choices[0].message.reasoning_content, "思考过程");
+
+  const onlyReasoning = await adaptLocalBlockResponse(
+    jsonResponse({ choices: [{ message: { reasoning_content: "只有思考" } }] }),
+    { requestedModel: "aq-gateway-test" },
+  );
+  assert.equal(onlyReasoning.status, 200);
+  const onlyPayload = await onlyReasoning.json();
+  assert.equal(onlyPayload.choices[0].message.reasoning_content, "只有思考");
+  assert.equal(onlyPayload.choices[0].message.content, "只有思考");
+
+  const sse = await adaptLocalStreamResponse(
+    jsonResponse({
+      choices: [{ message: { reasoning_content: "思考", content: "答案" } }],
+    }),
+    { requestedModel: "m" },
+  );
+  const data = parseSseData(await sse.text());
+  const deltas = data.slice(0, -1).map((line) => JSON.parse(line).choices[0].delta);
+  assert.equal(
+    deltas.find((delta) => delta.reasoning_content)?.reasoning_content,
+    "思考",
+  );
+  assert.equal(deltas.find((delta) => delta.content)?.content, "答案");
 });

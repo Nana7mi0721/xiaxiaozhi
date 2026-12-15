@@ -155,7 +155,6 @@ function mergeCurrentUser(credentials, current, fallbackTenant = "") {
   ).trim();
   if (!tenantId && Array.isArray(current?.tenantList)) {
     const match =
-      current.tenantList.find((item) => String(item?.tenantId ?? "") === loginTenantId) ||
       current.tenantList.find((item) => item?.isDefault === true || item?.current === true) ||
       current.tenantList[0];
     if (match?.tenantId !== undefined && match?.tenantId !== null) {
@@ -316,9 +315,11 @@ async function startSmsLoginServer({ backend, options, signal }) {
   let port = 0;
   let closed = false;
   let settled = false;
+  let loginInFlight = false;
   let resolveResult;
   let rejectResult;
   let timeoutTimer = null;
+  const sendingPhones = new Set();
   const resultPromise = new Promise((resolve, reject) => {
     resolveResult = resolve;
     rejectResult = reject;
@@ -356,14 +357,6 @@ async function startSmsLoginServer({ backend, options, signal }) {
       } catch {}
     }, 300);
     forceClose.unref?.();
-  }
-
-  function failResult(error) {
-    if (settled) return;
-    settled = true;
-    const mapped = userFacingError(error, "登录失败，请稍后重试。");
-    resolveResult({ type: "failed", error: mapped.message });
-    close();
   }
 
   function onAbort() {
@@ -437,15 +430,22 @@ async function startSmsLoginServer({ backend, options, signal }) {
           sendJson(res, 429, { ok: false, error: `请等待 ${wait} 秒后再获取验证码。` });
           return;
         }
+        if (sendingPhones.has(hash)) {
+          sendJson(res, 429, { ok: false, error: "验证码正在发送，请稍候。" });
+          return;
+        }
+        sendingPhones.add(hash);
         try {
-          await backend.ensureRunning();
-          await backend.sendSmsCode(phone);
+          await backend.ensureRunning({ signal: signal ?? undefined });
+          await backend.sendSmsCode(phone, { signal: signal ?? undefined });
           if (lastSendByPhone.size > 1000) lastSendByPhone.clear();
           lastSendByPhone.set(hash, Date.now());
           sendJson(res, 200, { ok: true, message: "验证码已发送" });
         } catch (error) {
           const mapped = userFacingError(error, "验证码发送失败，请稍后重试。");
           sendJson(res, mapped.status, { ok: false, error: mapped.message });
+        } finally {
+          sendingPhones.delete(hash);
         }
         return;
       }
@@ -463,9 +463,16 @@ async function startSmsLoginServer({ backend, options, signal }) {
         sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
         return;
       }
+      if (loginInFlight) {
+        sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
+        return;
+      }
+      loginInFlight = true;
       try {
-        await backend.ensureRunning();
-        const raw = await backend.loginBySms(phone, code);
+        await backend.ensureRunning({ signal: signal ?? undefined });
+        const raw = await backend.loginBySms(phone, code, {
+          signal: signal ?? undefined,
+        });
         const success = await finalizeSmsLogin({
           backend,
           options,
@@ -488,6 +495,8 @@ async function startSmsLoginServer({ backend, options, signal }) {
         }
         const mapped = userFacingError(error, "登录失败，请检查验证码后重试。");
         sendJson(res, mapped.status, { ok: false, error: mapped.message });
+      } finally {
+        loginInFlight = false;
       }
       return;
     }
@@ -542,6 +551,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
     });
     close();
   }, LOGIN_TIMEOUT_MS);
+  timeoutTimer.unref?.();
 
   async function waitForResult(callbackSignal) {
     if (callbackSignal?.aborted) {

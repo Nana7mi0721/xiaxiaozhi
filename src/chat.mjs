@@ -2,8 +2,6 @@ import {
   DEFAULT_HANGYAN_BASE_URL,
   DEFAULT_HANGYAN_CHAT_PATH,
   DEFAULT_HANGYAN_MODELS_PATH,
-  HANGYAN_MODEL_PREFIX,
-  NPM,
   SESSION_ID_HEADER,
 } from "./constants.mjs";
 import {
@@ -27,6 +25,7 @@ import {
   openAiErrorResponse,
   parseJsonSafe,
   sanitizeOutgoingHeaders,
+  waitForPromise,
 } from "./http.mjs";
 import {
   adaptLocalBlockResponse,
@@ -49,12 +48,19 @@ function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function normalizeRemoteUrl(value, fallback) {
+const DEFAULT_HANGYAN_ORIGIN = new URL(DEFAULT_HANGYAN_BASE_URL).origin;
+
+function normalizeRemoteUrl(value, fallback = DEFAULT_HANGYAN_BASE_URL) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return fallback;
   try {
     const url = new URL(raw);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.origin !== DEFAULT_HANGYAN_ORIGIN
+    ) {
       return fallback;
     }
     return url.href.replace(/\/+$/, "");
@@ -65,7 +71,22 @@ function normalizeRemoteUrl(value, fallback) {
 
 function normalizePath(value, fallback) {
   const text = typeof value === "string" ? value.trim() : "";
-  return text || fallback;
+  if (!text) return fallback;
+  if (
+    !text.startsWith("/") ||
+    text.startsWith("//") ||
+    text.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(text)
+  ) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(text, DEFAULT_HANGYAN_BASE_URL);
+    if (parsed.origin !== DEFAULT_HANGYAN_ORIGIN) return fallback;
+  } catch {
+    return fallback;
+  }
+  return text;
 }
 
 function expiresAtSeconds(value, nowSec) {
@@ -210,58 +231,100 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
     }
   }
 
-  async function getHangyanAccess(credentials, { forceRefresh = false, signal } = {}) {
+  async function getHangyanAccess(
+    credentials,
+    { forceRefresh = false, failedToken = "", signal } = {},
+  ) {
     const key = cachePrefix(credentials);
     const cached = state.hangyanTokens.get(key);
     const nowSec = Date.now() / 1000;
     if (!forceRefresh && cached?.accessToken && cached.expiresAtSec > nowSec + 60) {
       return cached;
     }
-    if (forceRefresh) {
-      try {
-        await backend.refreshHangyanToken(credentials, { signal });
-      } catch (error) {
-        if (error instanceof AuthExpiredError || signal?.aborted) throw error;
-      }
+    if (
+      forceRefresh &&
+      failedToken &&
+      cached?.accessToken &&
+      cached.accessToken !== failedToken &&
+      cached.expiresAtSec > nowSec + 60
+    ) {
+      return cached;
     }
-    const data = await backend.getHangyanToken(credentials, { signal });
-    if (!isObject(data) || typeof data.accessToken !== "string" || !data.accessToken) {
-      const status = String(data?.status ?? "").trim().toLowerCase();
-      if (/tokeninvalid|refreshexpired|notloggedin|unauthorized|invalid/.test(status)) {
-        throw new UpstreamChatError(
-          "厦小智个人套餐登录凭证已失效，请在厦小智客户端重新登录个人套餐后重试。",
-          {
-            status: 401,
-            code: "HANGYAN_AUTH_ERROR",
-            type: "authentication_error",
-            signIn: "kept",
-          },
-        );
+    if (!(state.hangyanTokenInFlight instanceof Map)) {
+      state.hangyanTokenInFlight = new Map();
+    }
+    const inFlight = state.hangyanTokenInFlight;
+    const existing = inFlight.get(key);
+    if (existing) return waitForPromise(existing, signal);
+
+    const task = (async () => {
+      const current = state.hangyanTokens.get(key);
+      const currentNow = Date.now() / 1000;
+      if (!forceRefresh && current?.accessToken && current.expiresAtSec > currentNow + 60) {
+        return current;
       }
-      if (/noteligible|hidden|notconfigured|disabled/.test(status)) {
-        throw new UpstreamChatError("当前账号未开通或未启用厦小智个人套餐。", {
-          status: 403,
-          code: "HANGYAN_NOT_ELIGIBLE",
-          type: "permission_error",
+      if (
+        forceRefresh &&
+        failedToken &&
+        current?.accessToken &&
+        current.accessToken !== failedToken &&
+        current.expiresAtSec > currentNow + 60
+      ) {
+        return current;
+      }
+      if (forceRefresh) {
+        try {
+          await backend.refreshHangyanToken(credentials);
+        } catch (error) {
+          if (error instanceof AuthExpiredError) throw error;
+        }
+      }
+      const data = await backend.getHangyanToken(credentials);
+      if (!isObject(data) || typeof data.accessToken !== "string" || !data.accessToken) {
+        const status = String(data?.status ?? "").trim().toLowerCase();
+        if (/tokeninvalid|refreshexpired|notloggedin|unauthorized|invalid/.test(status)) {
+          throw new UpstreamChatError(
+            "厦小智个人套餐登录凭证已失效，请在厦小智客户端重新登录个人套餐后重试。",
+            {
+              status: 401,
+              code: "HANGYAN_AUTH_ERROR",
+              type: "authentication_error",
+              signIn: "kept",
+            },
+          );
+        }
+        if (/noteligible|hidden|notconfigured|disabled/.test(status)) {
+          throw new UpstreamChatError("当前账号未开通或未启用厦小智个人套餐。", {
+            status: 403,
+            code: "HANGYAN_NOT_ELIGIBLE",
+            type: "permission_error",
+            signIn: "kept",
+          });
+        }
+        throw new UpstreamChatError("无法获取个人套餐访问令牌，请稍后重试。", {
+          status: 502,
+          code: "HANGYAN_TOKEN_ERROR",
+          type: "upstream_error",
           signIn: "kept",
         });
       }
-      throw new UpstreamChatError("无法获取个人套餐访问令牌，请稍后重试。", {
-        status: 502,
-        code: "HANGYAN_TOKEN_ERROR",
-        type: "upstream_error",
-        signIn: "kept",
-      });
+      const entry = {
+        accessToken: data.accessToken,
+        expiresAtSec: expiresAtSeconds(data.accessTokenExpiresAt, currentNow),
+        baseUrl: normalizeRemoteUrl(data.baseUrl, DEFAULT_HANGYAN_BASE_URL),
+        chatPath: normalizePath(data.chatPath, DEFAULT_HANGYAN_CHAT_PATH),
+        modelsPath: normalizePath(data.modelsPath, DEFAULT_HANGYAN_MODELS_PATH),
+      };
+      state.hangyanTokens.set(key, entry);
+      return entry;
+    })();
+    inFlight.set(key, task);
+    task.catch(() => {});
+    try {
+      return await waitForPromise(task, signal);
+    } finally {
+      if (inFlight.get(key) === task) inFlight.delete(key);
     }
-    const entry = {
-      accessToken: data.accessToken,
-      expiresAtSec: expiresAtSeconds(data.accessTokenExpiresAt, nowSec),
-      baseUrl: normalizeRemoteUrl(data.baseUrl, DEFAULT_HANGYAN_BASE_URL),
-      chatPath: normalizePath(data.chatPath, DEFAULT_HANGYAN_CHAT_PATH),
-      modelsPath: normalizePath(data.modelsPath, DEFAULT_HANGYAN_MODELS_PATH),
-    };
-    state.hangyanTokens.set(key, entry);
-    return entry;
   }
 
   async function hangyanErrorFromResponse(response) {
@@ -290,7 +353,11 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
     });
     if (response.status === 401) {
       await cancelBody(response);
-      access = await getHangyanAccess(credentials, { forceRefresh: true, signal });
+      access = await getHangyanAccess(credentials, {
+        forceRefresh: true,
+        failedToken: access.accessToken,
+        signal,
+      });
       url = joinURL(access.baseUrl, access.chatPath);
       response = await backend.chatHangyan({
         url,
@@ -358,7 +425,7 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
         activeKeyState,
         options,
         state,
-        { forceNew: true, signal },
+        { forceNew: true, failedKey: localKey, signal },
       );
       response = await requestWithKey(localKey);
       if (response.status === 401) throw await readLocalErrorResponse(response);
@@ -479,23 +546,34 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
   };
 }
 
-export function createLoaderOptions({ backend, options, state, log, auth }) {
-  const credentials = credentialsFromAuth(auth);
-  const keyState = credentials
-    ? createKeyState(auth, credentials, state, backend)
+export function createLoaderOptions({ backend, options, state, log, auth, getAuth }) {
+  const initialCredentials = credentialsFromAuth(auth);
+  const keyState = initialCredentials
+    ? createKeyState(auth, initialCredentials, state, backend)
     : { key: "", id: "", fingerprint: "" };
   const runtime = createChatRuntime({ backend, options, state, log });
   return {
     baseURL: `${backend.baseURL}/v1`,
     apiKey: keyState.key || "xiaxiaozhi-local",
     headers: {},
-    fetch: (input, init) =>
-      runtime.handleFetch(input, init, { auth, credentials, keyState }),
+    fetch: async (input, init) => {
+      let currentAuth = auth;
+      if (typeof getAuth === "function") {
+        try {
+          currentAuth = await getAuth();
+        } catch {
+          currentAuth = null;
+        }
+      }
+      const credentials = credentialsFromAuth(currentAuth);
+      const currentKeyState = credentials
+        ? createKeyState(currentAuth, credentials, state, backend)
+        : { key: "", id: "", fingerprint: "" };
+      return runtime.handleFetch(input, init, {
+        auth: currentAuth,
+        credentials,
+        keyState: currentKeyState,
+      });
+    },
   };
-}
-
-export function describeModelEndpoint(route) {
-  return route.kind === "hangyan"
-    ? `${DEFAULT_HANGYAN_BASE_URL}${DEFAULT_HANGYAN_CHAT_PATH}`
-    : `${NPM}:${HANGYAN_MODEL_PREFIX}${route.id}`;
 }

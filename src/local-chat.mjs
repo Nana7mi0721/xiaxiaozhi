@@ -5,7 +5,6 @@ import {
   SUCCESS_CODES,
 } from "./constants.mjs";
 import {
-  AppError,
   InputError,
   UpstreamChatError,
   isAbortError,
@@ -166,26 +165,20 @@ export function buildLocalMessages(messages) {
     if (text) systemParts.push(text);
   }
   const lastUser = list[lastUserIndex];
-  let userContent = normalizeContentForLocal(lastUser.content);
   const trailingTools = list
     .slice(lastUserIndex + 1)
     .filter((message) => message.role === "tool" || message.role === "function");
+  let userContent;
   if (trailingTools.length) {
-    const toolText = trailingTools
+    userContent = trailingTools
       .map((message, index) => {
         const label = message.name || message.toolCallId || `工具${index + 1}`;
         return `[工具结果 ${label}]\n${contentToText(message.content)}`.trim();
       })
+      .filter(Boolean)
       .join("\n\n");
-    if (toolText) {
-      if (typeof userContent === "string") {
-        userContent = userContent ? `${userContent}\n\n${toolText}` : toolText;
-      } else if (Array.isArray(userContent)) {
-        userContent = [...userContent, { type: "text", text: toolText }];
-      } else {
-        userContent = toolText;
-      }
-    }
+  } else {
+    userContent = normalizeContentForLocal(lastUser.content);
   }
   const emptyUser =
     typeof userContent === "string"
@@ -364,7 +357,9 @@ export function extractLocalChunk(payload) {
         ? delta.reasoning
         : typeof payload.reasoning_content === "string"
           ? payload.reasoning_content
-          : "";
+          : typeof payload.reasoning === "string"
+            ? payload.reasoning
+            : "";
   return {
     content,
     reasoning,
@@ -376,7 +371,7 @@ export function extractLocalChunk(payload) {
   };
 }
 
-export async function* parseSseStream(body) {
+export async function* parseSseStream(body, { signal } = {}) {
   if (!body || typeof body.getReader !== "function") return;
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -384,6 +379,16 @@ export async function* parseSseStream(body) {
   let dataLines = [];
   let eventName = "";
   let completed = false;
+  const cancelReader = () => {
+    try {
+      void Promise.resolve(reader.cancel()).catch(() => {});
+    } catch {}
+  };
+  const onAbort = () => cancelReader();
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   const flushEvent = () => {
     if (!dataLines.length) {
       eventName = "";
@@ -397,6 +402,7 @@ export async function* parseSseStream(body) {
   };
   try {
     while (true) {
+      if (signal?.aborted) break;
       const { done, value } = await reader.read();
       if (done) {
         completed = true;
@@ -429,6 +435,7 @@ export async function* parseSseStream(body) {
         });
       }
     }
+    if (signal?.aborted) return;
     buffer += decoder.decode();
     if (buffer) {
       let line = buffer;
@@ -439,6 +446,7 @@ export async function* parseSseStream(body) {
     const event = flushEvent();
     if (event) yield event;
   } finally {
+    signal?.removeEventListener?.("abort", onAbort);
     if (!completed) {
       try {
         await reader.cancel();
@@ -464,7 +472,7 @@ function consumePayloadValue(value, output) {
         return;
       }
     }
-    output.push(value);
+    output.content.push(value);
     return;
   }
   if (Array.isArray(value)) {
@@ -474,20 +482,27 @@ function consumePayloadValue(value, output) {
   if (!isObject(value)) return;
   const chunk = extractLocalChunk(value);
   if (chunk.error) throw mapLocalChatError(chunk.error);
-  if (chunk.content) output.push(chunk.content);
+  if (chunk.content) output.content.push(chunk.content);
+  if (chunk.reasoning) output.reasoning.push(chunk.reasoning);
 }
 
-export function aggregateLocalBlockPayload(payload) {
-  const output = [];
+export function aggregateLocalBlockParts(payload) {
+  const output = { content: [], reasoning: [] };
   consumePayloadValue(payload, output);
-  const content = output.join("");
-  if (!content.trim()) {
+  const content = output.content.join("");
+  const reasoning = output.reasoning.join("");
+  if (!content.trim() && !reasoning.trim()) {
     throw new UpstreamChatError(
       "厦小智平台模型未返回内容，可能是活动算力不足、模型暂不可用或请求被限制。请稍后重试或切换其他模型。",
       { status: 502, code: "EMPTY_RESPONSE", type: "upstream_error" },
     );
   }
-  return content;
+  return { content, reasoning };
+}
+
+export function aggregateLocalBlockPayload(payload) {
+  const { content, reasoning } = aggregateLocalBlockParts(payload);
+  return content.trim() ? content : reasoning;
 }
 
 function chunkObject({ id, created, model, delta, finishReason = null }) {
@@ -508,15 +523,21 @@ function sseHeaders() {
   };
 }
 
-function responseFromText(text, requestedModel) {
+function responseFromParts(content, reasoning, requestedModel) {
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
+  const text = content.trim() ? content : reasoning;
   const stream = new ReadableStream({
     start(controller) {
       const send = (object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(object)}\n\n`));
       send(chunkObject({ id, created, model: requestedModel, delta: { role: "assistant" } }));
-      send(chunkObject({ id, created, model: requestedModel, delta: { content: text } }));
+      if (reasoning) {
+        send(chunkObject({ id, created, model: requestedModel, delta: { reasoning_content: reasoning } }));
+      }
+      if (text) {
+        send(chunkObject({ id, created, model: requestedModel, delta: { content: text } }));
+      }
       send(chunkObject({ id, created, model: requestedModel, delta: {}, finishReason: "stop" }));
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       controller.close();
@@ -533,14 +554,58 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
     if (payload === null) {
       throw mapLocalChatError(text, { status: upstreamResponse.status });
     }
-    const content = aggregateLocalBlockPayload(payload);
-    return responseFromText(content, requestedModel);
+    const { content, reasoning } = aggregateLocalBlockParts(payload);
+    return responseFromParts(content, reasoning, requestedModel);
   }
-  const iterator = parseSseStream(upstreamResponse.body)[Symbol.asyncIterator]();
+  let closed = false;
+  let streamController = null;
+  const abortReason = () =>
+    signal?.reason ?? new DOMException("Aborted", "AbortError");
+  const streamAbort = new AbortController();
+  const abortStream = () => {
+    if (!streamAbort.signal.aborted) streamAbort.abort(abortReason());
+  };
+  const iterator = parseSseStream(upstreamResponse.body, {
+    signal: streamAbort.signal,
+  })[Symbol.asyncIterator]();
+  let iteratorClosing = null;
+  const closeIterator = () => {
+    abortStream();
+    if (!iteratorClosing) {
+      iteratorClosing = (async () => {
+        try {
+          await iterator.return?.();
+        } catch {}
+      })();
+    }
+    return iteratorClosing;
+  };
+  const onExternalAbort = () => abortStream();
+  const onAbort = () => {
+    if (closed) return;
+    closed = true;
+    void closeIterator();
+    try {
+      streamController?.error(abortReason());
+    } catch {}
+  };
+  const detachAbort = () => {
+    signal?.removeEventListener?.("abort", onExternalAbort);
+    signal?.removeEventListener?.("abort", onAbort);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      abortStream();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   let first = null;
   let finishReason = null;
   try {
     while (true) {
+      if (signal?.aborted || streamAbort.signal.aborted) throw abortReason();
       const next = await iterator.next();
       if (next.done) break;
       const raw = String(next.value?.data ?? "").trim();
@@ -557,15 +622,19 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
       }
     }
   } catch (error) {
-    try {
-      await iterator.return?.();
-    } catch {}
+    detachAbort();
+    await closeIterator();
+    if (signal?.aborted) throw abortReason();
     throw error;
   }
+  if (signal?.aborted || streamAbort.signal.aborted) {
+    detachAbort();
+    await closeIterator();
+    throw abortReason();
+  }
   if (!first) {
-    try {
-      await iterator.return?.();
-    } catch {}
+    detachAbort();
+    await closeIterator();
     throw new UpstreamChatError(
       "厦小智平台模型未返回内容，可能是活动算力不足、模型暂不可用或请求被限制。请稍后重试或切换其他模型。",
       { status: 502, code: "EMPTY_RESPONSE", type: "upstream_error" },
@@ -574,12 +643,22 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
-  let closed = false;
-  let iteratorClosed = false;
   const stream = new ReadableStream({
     start(controller) {
+      streamController = controller;
+      if (closed) {
+        try {
+          controller.error(abortReason());
+        } catch {}
+        void closeIterator();
+        return;
+      }
       const send = (object) => {
-        if (!closed) controller.enqueue(encoder.encode(`data: ${JSON.stringify(object)}\n\n`));
+        if (!closed) {
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(object)}\n\n`));
+          } catch {}
+        }
       };
       const sendChunk = (delta, reason = null) =>
         send(chunkObject({ id, created, model: requestedModel, delta, finishReason: reason }));
@@ -590,15 +669,9 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
         closed = true;
         controller.close();
       };
-      const closeIterator = async () => {
-        if (iteratorClosed) return;
-        iteratorClosed = true;
-        try {
-          await iterator.return?.();
-        } catch {}
-      };
       const pump = async () => {
         try {
+          if (closed) return;
           sendChunk({ role: "assistant" });
           sendChunk({
             ...(first.content ? { content: first.content } : {}),
@@ -625,31 +698,31 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
               });
             }
           }
-          sendDone();
+          if (!closed) sendDone();
         } catch (error) {
           if (closed) return;
-          if (signal?.aborted || isAbortError(error)) {
+          if (signal?.aborted || streamAbort.signal.aborted || isAbortError(error)) {
             closed = true;
             try {
-              controller.error(error);
+              controller.error(signal?.aborted ? abortReason() : error);
             } catch {}
             return;
           }
           sendChunk({
             content: `\n\n[流式输出中断：${sanitizeMessage(error?.message, "上游连接中断", 200)}]`,
           });
-          sendDone();
+          if (!closed) sendDone();
         } finally {
+          detachAbort();
           await closeIterator();
         }
       };
       void pump();
     },
     async cancel() {
-      if (!closed) {
-        closed = true;
-        await closeIterator();
-      }
+      closed = true;
+      detachAbort();
+      await closeIterator();
     },
   });
   return new Response(stream, { status: 200, headers: sseHeaders() });
@@ -664,7 +737,8 @@ export async function adaptLocalBlockResponse(upstreamResponse, { requestedModel
       code: "INVALID_RESPONSE",
     });
   }
-  const content = aggregateLocalBlockPayload(payload);
+  const { content, reasoning } = aggregateLocalBlockParts(payload);
+  const messageContent = content.trim() ? content : reasoning;
   return jsonResponse(
     200,
     {
@@ -675,7 +749,11 @@ export async function adaptLocalBlockResponse(upstreamResponse, { requestedModel
       choices: [
         {
           index: 0,
-          message: { role: "assistant", content },
+          message: {
+            role: "assistant",
+            content: messageContent,
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
+          },
           finish_reason: "stop",
         },
       ],
@@ -695,8 +773,4 @@ export async function readLocalErrorResponse(response) {
       ? extractErrorMessage(payload, text || `HTTP ${response.status}`)
       : text || `HTTP ${response.status}`;
   return mapLocalChatError(message, { status: response.status });
-}
-
-export function isAppError(error) {
-  return error instanceof AppError;
 }

@@ -85,9 +85,12 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
   const state = {
     catalog: null,
     usageCache: new Map(),
+    usageInFlight: new Map(),
     checkinLocks: new Map(),
     hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
     localKeys: new Map(),
+    localKeyInFlight: new Map(),
   };
 
   const log = (level, message) => {
@@ -187,6 +190,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
           state,
           log,
           auth,
+          getAuth,
         });
       },
       usage: createUsageHook({ backend, options: opts, state }),

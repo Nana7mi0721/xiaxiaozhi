@@ -107,6 +107,71 @@ test("backend.ensureRunning 自动以 --hidden 启动最新版客户端", async 
   assert.equal(spawns[0].spawnOptions.stdio, "ignore");
 });
 
+test("backend.ensureRunning 单个调用方取消不会连累并发请求", async () => {
+  let releaseHealth;
+  const healthGate = new Promise((resolve) => {
+    releaseHealth = resolve;
+  });
+  let healthCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith("/api/desktop/health")) {
+      healthCalls += 1;
+      await healthGate;
+      return jsonResponse({ status: "ok" });
+    }
+    return jsonResponse({}, 404);
+  };
+  const backend = createBackendClient({
+    options: resolveOptions({}, { autoStartBackend: false }),
+    fetchImpl,
+  });
+  const controllerA = new AbortController();
+  const controllerB = new AbortController();
+  const first = backend.ensureRunning({ signal: controllerA.signal });
+  const second = backend.ensureRunning({ signal: controllerB.signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controllerA.abort();
+  await assert.rejects(() => first, (error) => error?.name === "AbortError");
+  releaseHealth();
+  assert.equal(await second, true);
+  assert.equal(healthCalls, 1);
+});
+
+test("backend.ensureRunning 自定义无效 desktopPath 时不扫描默认目录", async () => {
+  const fetchImpl = async (url) =>
+    String(url).endsWith("/api/desktop/health")
+      ? jsonResponse({ status: "down" })
+      : jsonResponse({}, 404);
+  const falsePositive =
+    "C:\\Program Files\\fxz-desktop-xiaxiaozhi\\fxz-desktop-xiaxiaozhi.exe";
+  const spawns = [];
+  const fsImpl = {
+    existsSync: (candidate) => candidate === falsePositive,
+    statSync: () => ({ isFile: () => true }),
+    readdirSync: () => [],
+  };
+  const spawnImpl = (...args) => {
+    spawns.push(args);
+    return { on() {}, unref() {} };
+  };
+  const backend = createBackendClient({
+    options: resolveOptions(
+      {},
+      { autoStartBackend: true, desktopPath: "D:\\Missing\\fxz" },
+    ),
+    fetchImpl,
+    spawnImpl,
+    fsImpl,
+  });
+  await assert.rejects(
+    () => backend.ensureRunning(),
+    (error) =>
+      error instanceof BackendUnavailableError &&
+      /未找到厦小智客户端可执行文件/.test(error.userMessage),
+  );
+  assert.equal(spawns.length, 0);
+});
+
 test("backend.getLastLogin 识别登录态并容忍缺失", async () => {
   let calls = 0;
   const { fetchImpl } = makeFetch({
@@ -369,6 +434,136 @@ test("短信登录本地页面完成状态校验、验证码发送与登录", as
     assert.equal(result.localApiKey, "local-key-1");
     assert.equal(result.localApiKeyId, "9");
     assert.equal(result.uid, "1001");
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("短信登录并发发送验证码只调用一次后端", async () => {
+  let releaseSend;
+  const sendGate = new Promise((resolve) => {
+    releaseSend = resolve;
+  });
+  let sendStartedResolve;
+  const sendStarted = new Promise((resolve) => {
+    sendStartedResolve = resolve;
+  });
+  const sendCalls = [];
+  const { backend } = makeLoginBackend({
+    sendSmsCode: async (phone) => {
+      sendCalls.push(phone);
+      sendStartedResolve();
+      await sendGate;
+      return {};
+    },
+  });
+  const methods = createLoginMethods({
+    backend,
+    options: { localApiKeyName: "Magpie 插件" },
+  });
+  const sms = methods.find((method) => method.label.includes("短信"));
+  const controller = new AbortController();
+  const session = await sms.authorize({}, { signal: controller.signal });
+  const loginUrl = new URL(session.url);
+  const state = loginUrl.searchParams.get("state");
+  const callbackPromise = session.callback("", {});
+  try {
+    const headers = {
+      "content-type": "application/json",
+      "x-login-state": state,
+    };
+    const body = JSON.stringify({ phone: "13800138000", state });
+    const first = fetch(`${loginUrl.origin}/api/send-code`, {
+      method: "POST",
+      headers,
+      body,
+    });
+    await sendStarted;
+    const secondResponse = await fetch(`${loginUrl.origin}/api/send-code`, {
+      method: "POST",
+      headers,
+      body,
+    });
+    assert.equal(secondResponse.status, 429);
+    await secondResponse.json();
+    releaseSend();
+    const firstResponse = await first;
+    assert.equal(firstResponse.status, 200);
+    await firstResponse.json();
+    assert.equal(sendCalls.length, 1);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("短信登录并发提交只调用一次后端登录", async () => {
+  let releaseLogin;
+  const loginGate = new Promise((resolve) => {
+    releaseLogin = resolve;
+  });
+  let loginStartedResolve;
+  const loginStarted = new Promise((resolve) => {
+    loginStartedResolve = resolve;
+  });
+  const loginCalls = [];
+  const { backend } = makeLoginBackend({
+    loginBySms: async (phone, code) => {
+      loginCalls.push({ phone, code });
+      loginStartedResolve();
+      await loginGate;
+      return {
+        accessToken: "sms-access",
+        macKey: "sms-mac",
+        refreshToken: "sms-refresh",
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+        userId: "1001",
+        tenantId: "10",
+      };
+    },
+  });
+  const methods = createLoginMethods({
+    backend,
+    options: { localApiKeyName: "Magpie 插件" },
+  });
+  const sms = methods.find((method) => method.label.includes("短信"));
+  const controller = new AbortController();
+  const session = await sms.authorize({}, { signal: controller.signal });
+  const loginUrl = new URL(session.url);
+  const state = loginUrl.searchParams.get("state");
+  const callbackPromise = session.callback("", {});
+  try {
+    const headers = {
+      "content-type": "application/json",
+      "x-login-state": state,
+    };
+    const body = JSON.stringify({
+      phone: "13800138000",
+      code: "123456",
+      state,
+    });
+    const first = fetch(`${loginUrl.origin}/api/login`, {
+      method: "POST",
+      headers,
+      body,
+    });
+    await loginStarted;
+    const secondResponse = await fetch(`${loginUrl.origin}/api/login`, {
+      method: "POST",
+      headers,
+      body,
+    });
+    assert.equal(secondResponse.status, 409);
+    const secondPayload = await secondResponse.json();
+    assert.equal(secondPayload.ok, false);
+    releaseLogin();
+    const firstResponse = await first;
+    assert.equal(firstResponse.status, 200);
+    await firstResponse.json();
+    assert.equal(loginCalls.length, 1);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
   } finally {
     controller.abort();
     await callbackPromise.catch(() => {});

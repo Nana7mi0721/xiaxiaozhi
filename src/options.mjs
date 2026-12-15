@@ -32,13 +32,12 @@ export function resolveOptions(input = {}, options = {}) {
       process.env.FXZ_DESKTOP_PATH ||
       process.env.XIAXIAOZHI_HOME ||
       DEFAULT_DESKTOP_PATH,
-    autoStartBackend: true,
     usageCacheMs: 20000,
     catalogCacheMs: 300000,
     networkProfile: DEFAULT_NETWORK_PROFILE,
     localApiKeyName: DEFAULT_LOCAL_KEY_NAME,
     requestTimeoutMs: 20000,
-    debug: false,
+    allowRemoteBackend: false,
   };
   const merged = { ...defaults, ...supplied };
   const explicitAutoStart =
@@ -47,10 +46,6 @@ export function resolveOptions(input = {}, options = {}) {
       : undefined;
   const explicitDebug =
     typeof supplied.debug === "boolean" ? supplied.debug : undefined;
-  const dynamicAutoStart =
-    explicitAutoStart === undefined ? dynamicOption(input, "auto_start") : undefined;
-  const dynamicDebug =
-    explicitDebug === undefined ? dynamicOption(input, "debug") : undefined;
   const desktopPath =
     typeof merged.desktopPath === "string" && merged.desktopPath.trim()
       ? merged.desktopPath.trim()
@@ -63,25 +58,36 @@ export function resolveOptions(input = {}, options = {}) {
     typeof merged.localApiKeyName === "string" && merged.localApiKeyName.trim()
       ? merged.localApiKeyName.trim().slice(0, 64)
       : DEFAULT_LOCAL_KEY_NAME;
-  return {
-    backendURL: normalizeBackendURL(merged.backendURL, DEFAULT_BACKEND_URL),
+  const allowRemoteBackend = supplied.allowRemoteBackend === true;
+  const resolved = {
+    backendURL: normalizeBackendURL(merged.backendURL, DEFAULT_BACKEND_URL, {
+      allowRemote: allowRemoteBackend,
+    }),
     desktopPath,
-    autoStartBackend:
-      explicitAutoStart !== undefined
-        ? explicitAutoStart
-        : typeof dynamicAutoStart === "boolean"
-          ? dynamicAutoStart
-          : true,
     usageCacheMs: positiveNumber(merged.usageCacheMs, defaults.usageCacheMs, 10 * 60 * 1000),
     catalogCacheMs: positiveNumber(merged.catalogCacheMs, defaults.catalogCacheMs, 60 * 60 * 1000),
     networkProfile,
     localApiKeyName,
     requestTimeoutMs: positiveNumber(merged.requestTimeoutMs, defaults.requestTimeoutMs, 120000),
-    debug:
-      explicitDebug !== undefined
-        ? explicitDebug
-        : typeof dynamicDebug === "boolean"
-          ? dynamicDebug
-          : false,
+    allowRemoteBackend,
   };
+  Object.defineProperty(resolved, "autoStartBackend", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (explicitAutoStart !== undefined) return explicitAutoStart;
+      const dynamic = dynamicOption(input, "auto_start");
+      return typeof dynamic === "boolean" ? dynamic : true;
+    },
+  });
+  Object.defineProperty(resolved, "debug", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (explicitDebug !== undefined) return explicitDebug;
+      const dynamic = dynamicOption(input, "debug");
+      return typeof dynamic === "boolean" ? dynamic : false;
+    },
+  });
+  return resolved;
 }

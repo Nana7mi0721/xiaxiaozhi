@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- 修复流式响应取消时的 `ReferenceError`，确保上游 SSE reader 被正确释放
+- 收紧杭研网关与本地后端地址边界：仅允许同源 HTTPS 杭研网关与回环后端（远程后端需显式开启 `allowRemoteBackend`）
+- 流式请求、本地令牌创建、杭研 Token 刷新与短信登录增加单飞锁/并发锁，避免重复创建令牌或并发重入
+- 修复 `ensureRunning` 共享取消信号导致并发请求被连坐取消的问题
+- 每次聊天请求实时读取 `getAuth` 凭据，支持 `auth.refresh` 热更新
+- 修复秒级 `expires` 归一化、MAC 请求头构造、租户列表无效匹配、跨平台客户端路径生成
+- 平台模型保留 `reasoning_content`，工具续轮不再重复发送上一条用户消息
+- 签到幂等键改为北京时间自然日，余额缓存增加并发去重、过期清理与容量上限
+- 日志与错误信息新增手机号脱敏，清理未使用代码并同步 Magpie 动态开关
+
 ## [0.1.0] - 2026-12-15
 
 ### 新增

@@ -12,12 +12,29 @@ import {
   isAuthFailureCode,
 } from "./errors.mjs";
 
-export function normalizeBackendURL(value, fallback = DEFAULT_BACKEND_URL) {
+export function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || host === "::1") return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+export function normalizeBackendURL(
+  value,
+  fallback = DEFAULT_BACKEND_URL,
+  { allowRemote = false } = {},
+) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return fallback;
   try {
     const url = new URL(raw);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      return fallback;
+    }
+    if (!allowRemote && !isLoopbackHost(url.hostname)) {
       return fallback;
     }
     return url.href.replace(/\/+$/, "");
@@ -29,8 +46,31 @@ export function normalizeBackendURL(value, fallback = DEFAULT_BACKEND_URL) {
 export function joinURL(base, path) {
   const root = String(base ?? "").replace(/\/+$/, "");
   const tail = String(path ?? "");
-  if (/^https?:\/\//i.test(tail)) return tail;
   return `${root}${tail.startsWith("/") ? "" : "/"}${tail}`;
+}
+
+export function waitForPromise(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () =>
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 export function withTimeout(signal, timeoutMs) {
@@ -224,15 +264,6 @@ export function openAiErrorResponse(error, { defaultSignIn = "kept" } = {}) {
     },
     headers,
   );
-}
-
-export async function fetchJson(responsePromise) {
-  try {
-    const response = await responsePromise;
-    return await parseJsonResponse(response);
-  } catch (error) {
-    throw normalizeFetchError(error);
-  }
 }
 
 export function normalizeFetchError(error) {

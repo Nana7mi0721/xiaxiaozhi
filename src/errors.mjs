@@ -10,6 +10,7 @@ export function sanitizeMessage(value, fallback = "操作失败，请稍后重�
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***")
     .replace(/MAC\s+id="[^"]*"[^\r\n]*/gi, "MAC ***")
     .replace(/[A-Za-z0-9_-]{48,}={0,2}/g, "***")
+    .replace(/(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, "$1****$2")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();

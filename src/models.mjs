@@ -4,7 +4,6 @@ import {
   HANGYAN_MODEL_PREFIX,
   NPM,
   PLATFORM_MODEL_PREFIX,
-  PROVIDER_NAME,
 } from "./constants.mjs";
 
 function positiveInt(value, fallback) {
@@ -196,8 +195,4 @@ export function resolveModelRoute(rawModel, catalog = []) {
         },
     upstreamModel: kind === "hangyan" ? hangyanUpstreamModel(id) : id,
   };
-}
-
-export function providerDisplayName(model) {
-  return model?.name || PROVIDER_NAME;
 }

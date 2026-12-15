@@ -9,10 +9,12 @@ import {
   BackendUnavailableError,
   sanitizeMessage,
 } from "./errors.mjs";
+import { waitForPromise } from "./http.mjs";
 
 const numberFormatter = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
+const MAX_USAGE_CACHE_ENTRIES = 64;
 
 export function formatNumber(value) {
   const number = Number(value);
@@ -106,9 +108,6 @@ export function buildUsage({
   if (accountInfo) {
     const totalRaw = asNumber(accountInfo.tokenLimitMonthly ?? accountInfo.totalQuota);
     const usedRaw = asNumber(accountInfo.tokenUsedMonthly ?? accountInfo.usedQuota);
-    const remainingRaw = asNumber(
-      accountInfo.tokenRemainingMonthly ?? accountInfo.remainingQuota,
-    );
     const resetsAt = parseDateValue(accountInfo.nextResetAt);
     if (totalRaw !== null && totalRaw > 0) {
       const used = Math.min(Math.max(usedRaw ?? 0, 0), totalRaw);
@@ -164,6 +163,29 @@ function usageCacheKey(credentials) {
   return `${owner}|${credentialFingerprint(credentials)}`;
 }
 
+function pruneUsageCache(state, { keepKey = "", now = Date.now() } = {}) {
+  if (!(state.usageCache instanceof Map)) return;
+  for (const [key, entry] of [...state.usageCache.entries()]) {
+    if (key === keepKey) continue;
+    const ttl = Number(entry?.ttl);
+    const at = Number(entry?.at);
+    if (!Number.isFinite(ttl) || !Number.isFinite(at) || now - at >= ttl) {
+      state.usageCache.delete(key);
+    }
+  }
+  while (state.usageCache.size > MAX_USAGE_CACHE_ENTRIES) {
+    let candidate = null;
+    for (const key of state.usageCache.keys()) {
+      if (key !== keepKey) {
+        candidate = key;
+        break;
+      }
+    }
+    if (candidate === null) break;
+    state.usageCache.delete(candidate);
+  }
+}
+
 export async function readUsage({
   backend,
   credentials,
@@ -172,9 +194,15 @@ export async function readUsage({
   signal,
 }) {
   if (!(state.usageCache instanceof Map)) state.usageCache = new Map();
+  if (!(state.usageInFlight instanceof Map)) state.usageInFlight = new Map();
   const cacheKey = usageCacheKey(credentials);
+  pruneUsageCache(state);
   const cached = state.usageCache.get(cacheKey);
   if (cached && Date.now() - cached.at < cached.ttl) return cached.value;
+  if (cached) state.usageCache.delete(cacheKey);
+  const inFlight = state.usageInFlight;
+  const existing = inFlight.get(cacheKey);
+  if (existing) return waitForPromise(existing, signal);
 
   const user =
     credentials.displayName ||
@@ -184,78 +212,89 @@ export async function readUsage({
     "厦小智用户";
 
   const cacheResult = (value, ttl) => {
+    state.usageCache.delete(cacheKey);
     state.usageCache.set(cacheKey, { at: Date.now(), ttl, value });
+    pruneUsageCache(state, { keepKey: cacheKey });
     return value;
   };
 
-  await backend.ensureRunning({ signal });
-  const results = await Promise.allSettled([
-    backend.getActivitySummary(credentials, { signal }),
-    backend.getTokenAccount(credentials, { signal }),
-    backend.getHangyanBalance(credentials, { signal }),
-  ]);
-  const authFailure = results.find(
-    (result) => result.status === "rejected" && result.reason instanceof AuthExpiredError,
-  );
-  if (authFailure) {
-    return cacheResult(
-      {
-        error: "厦小智登录已失效，请重新登录。",
-        signIn: "expired",
-        windows: [],
-      },
-      3000,
+  const task = (async () => {
+    await backend.ensureRunning();
+    const results = await Promise.allSettled([
+      backend.getActivitySummary(credentials),
+      backend.getTokenAccount(credentials),
+      backend.getHangyanBalance(credentials),
+    ]);
+    const authFailure = results.find(
+      (result) => result.status === "rejected" && result.reason instanceof AuthExpiredError,
     );
-  }
-  const activitySummary = results[0].status === "fulfilled" ? results[0].value : null;
-  const accountInfo = results[1].status === "fulfilled" ? results[1].value : null;
-  const hangyanBalance = results[2].status === "fulfilled" ? results[2].value : null;
-  const value = buildUsage({
-    activitySummary,
-    accountInfo,
-    hangyanBalance,
-    user,
-    plan: "厦小智",
-    signIn: "kept",
-  });
-  if (!value.windows.length) {
-    const firstError = results.find((result) => result.status === "rejected");
-    if (firstError?.status === "rejected") {
-      const reason = firstError.reason;
-      if (reason instanceof BackendUnavailableError) {
-        backend.markDown?.();
+    if (authFailure) {
+      return cacheResult(
+        {
+          error: "厦小智登录已失效，请重新登录。",
+          signIn: "expired",
+          windows: [],
+        },
+        3000,
+      );
+    }
+    const activitySummary = results[0].status === "fulfilled" ? results[0].value : null;
+    const accountInfo = results[1].status === "fulfilled" ? results[1].value : null;
+    const hangyanBalance = results[2].status === "fulfilled" ? results[2].value : null;
+    const value = buildUsage({
+      activitySummary,
+      accountInfo,
+      hangyanBalance,
+      user,
+      plan: "厦小智",
+      signIn: "kept",
+    });
+    if (!value.windows.length) {
+      const firstError = results.find((result) => result.status === "rejected");
+      if (firstError?.status === "rejected") {
+        const reason = firstError.reason;
+        if (reason instanceof BackendUnavailableError) {
+          backend.markDown?.();
+          return cacheResult(
+            {
+              error: reason.userMessage,
+              signIn: "kept",
+              windows: [],
+            },
+            3000,
+          );
+        }
+        const message =
+          reason instanceof ApiError
+            ? reason.userMessage
+            : sanitizeMessage(reason?.message, "读取厦小智余额失败，请稍后重试。");
         return cacheResult(
           {
-            error: reason.userMessage,
+            error: message,
             signIn: "kept",
             windows: [],
           },
-          3000,
+          5000,
         );
       }
-      const message =
-        reason instanceof ApiError
-          ? reason.userMessage
-          : sanitizeMessage(reason?.message, "读取厦小智余额失败，请稍后重试。");
       return cacheResult(
         {
-          error: message,
+          error: "暂未读取到余额信息。",
           signIn: "kept",
           windows: [],
         },
         5000,
       );
     }
-    return cacheResult(
-      {
-        error: "暂未读取到余额信息。",
-        signIn: "kept",
-        windows: [],
-      },
-      5000,
-    );
+    return cacheResult(value, options.usageCacheMs);
+  })();
+  inFlight.set(cacheKey, task);
+  task.catch(() => {});
+  try {
+    return await waitForPromise(task, signal);
+  } finally {
+    if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
   }
-  return cacheResult(value, options.usageCacheMs);
 }
 
 export function createUsageHook({ backend, options, state }) {

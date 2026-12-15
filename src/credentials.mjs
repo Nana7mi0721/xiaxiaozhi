@@ -120,7 +120,6 @@ export function normalizeCredentials(raw, fallback = {}) {
   if (!tenantId) tenantId = loginTenantId;
   if (!tenantId && Array.isArray(tenantList) && tenantList.length) {
     const matched =
-      tenantList.find((item) => String(item?.tenantId ?? "") === loginTenantId) ||
       tenantList.find((item) => item?.isDefault === true || item?.current === true) ||
       tenantList[0];
     if (matched && matched.tenantId !== undefined && matched.tenantId !== null) {
@@ -210,12 +209,15 @@ export function isCredentialExpired(credentials, now = Date.now()) {
 
 export function credentialsFromAuth(auth) {
   if (!auth || typeof auth !== "object") return null;
+  const expiresMs = normalizeExpiryMs(auth.expiresMs ?? auth.expires);
   const normalized = normalizeCredentials({
     ...auth,
     accessToken: auth.accessToken ?? auth.access,
     refreshToken: auth.refreshToken ?? auth.refresh,
-    expiresAt: auth.expiresAt ?? (Number(auth.expires) > 0 ? new Date(Number(auth.expires)).toISOString() : ""),
-    expires: auth.expires,
+    expiresAt:
+      auth.expiresAt ??
+      (expiresMs ? new Date(expiresMs).toISOString() : ""),
+    expires: expiresMs ?? auth.expires,
   });
   return normalized;
 }
