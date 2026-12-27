@@ -1,6 +1,4 @@
-<div align="center">
-  <img src="assets/banner.svg" alt="厦小智 × Magpie" width="100%">
-</div>
+<h1 align="center">厦小智 × Magpie</h1>
 
 <p align="center">
   <a href="https://github.com/Nana7mi0721/xiaxiaozhi/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/xiaxiaozhi/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -185,8 +183,7 @@ magpie plugin options xiaxiaozhi '{"debug": false}'
 flowchart LR
   Agent["Agent / Magpie"] --> Plugin["厦小智插件<br/>OpenAI 兼容 fetch"]
   Plugin -->|"auto：本机服务已运行"| Local["厦小智本地服务<br/>127.0.0.1:18530"]
-  Plugin -->|"auto：本机未运行 / remote"| Cloud["厦小智云端<br/>fxz.cmfj-ai.com"]
-  Plugin -->|"平台模型：MAC 签名直连"| Cloud
+  Plugin -->|"auto 回退 / remote / 平台模型 MAC 直连"| Cloud["厦小智云端<br/>fxz.cmfj-ai.com"]
   Plugin -->|"个人套餐 lingxi-hangyan-*"| Hangyan["杭研 OpenAI 兼容网关"]
   Local --> Client["厦小智桌面客户端（已启动）"]
   Cloud --> Enterprise["厦门大学统一身份认证"]
@@ -288,14 +285,14 @@ npm test
 | 路径 | 说明 |
 | --- | --- |
 | `index.mjs` | 插件入口：Provider、认证方法、usage / checkin / refresh 钩子 |
-| `src/backend.mjs` | 厦小智本地/云端服务客户端、桌面请求头、企业认证接口与进程启动 |
+| `src/backend.mjs` | 厦小智本地/云端服务客户端、桌面请求头、企业认证接口与云端模型网关 |
 | `src/enterprise.mjs` | 企业登录 PKCE、事务归一化与凭据提取 |
 | `src/login.mjs`、`src/login-page.mjs` | 本机登录态、厦大企业网页登录与短信登录流程 |
 | `src/chat.mjs`、`src/platform-chat.mjs` | 模型路由、平台聊天适配与杭研请求转换 |
 | `src/checkin.mjs` | 每日福利判断、互斥、并发锁与领取 |
 | `src/usage.mjs` | 余额与用量汇总及单位换算 |
 | `src/models.mjs` | 动态模型目录与内置回退模型 |
-| `test/` | 102 项单元与集成测试 |
+| `test/` | 98 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
