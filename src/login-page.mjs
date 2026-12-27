@@ -299,7 +299,7 @@ export function renderLoginPage({ nonce, state }) {
         </div>
         <button id="submit" class="submit" type="button">登录并返回 Magpie</button>
         <p id="message" class="message" role="status" aria-live="polite"></p>
-        <p class="note">登录凭据只保存在本机 Magpie 中，不会发送到第三方。为调用平台模型，插件会在厦小智「我的空间 › 令牌管理」中创建一个名为「Magpie 插件」的本地令牌。</p>
+        <p class="note">登录凭据只保存在本机 Magpie 中，不会发送到第三方。</p>
       </div>
       <div id="done-view" class="done" hidden>
         <div class="check">✓</div>

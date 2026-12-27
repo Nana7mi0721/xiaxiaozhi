@@ -1120,7 +1120,7 @@ export function createLoginMethods({ backend, options }) {
         return {
           url: "",
           instructions:
-            "将读取本机厦小智客户端的登录状态。若本机未登录，请先打开厦小智完成登录，或改用短信验证码登录。",
+            "将读取本机厦小智客户端的登录状态。若本机未登录，请先打开厦小智完成登录，或改用网页登录。",
           method: "auto",
           callback: async (_code, callbackContext = {}) => {
             const signal = callbackContext?.signal ?? context?.signal;
@@ -1132,7 +1132,7 @@ export function createLoginMethods({ backend, options }) {
                 type: "failed",
                 error: sanitizeMessage(
                   error?.userMessage ?? error?.message,
-                  "读取本机登录态失败，请改用短信验证码登录。",
+                  "读取本机登录态失败，请改用网页登录。",
                   400,
                 ),
               };
@@ -1168,7 +1168,7 @@ export function createLoginMethods({ backend, options }) {
                 type: "failed",
                 error: sanitizeMessage(
                   error?.userMessage ?? error?.message,
-                  "短信登录失败，请重试。",
+                  "网页登录失败，请重试。",
                   400,
                 ),
               };

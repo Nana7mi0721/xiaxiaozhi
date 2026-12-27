@@ -565,7 +565,7 @@ async function startEnterpriseLogin(methods) {
   return { session, url, state, controller, callbackPromise };
 }
 
-test("企业登录：跳转厦大认证、回调换票并创建本地令牌", async () => {
+test("企业登录：跳转厦大认证并回调换票", async () => {
   const { backend, calls } = makeEnterpriseBackend();
   const methods = createLoginMethods({
     backend,

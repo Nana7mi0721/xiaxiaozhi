@@ -4,7 +4,7 @@
   <a href="https://github.com/Nana7mi0721/xiaxiaozhi/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/xiaxiaozhi/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Nana7mi0721/xiaxiaozhi?style=flat-square&amp;color=2ea44f" alt="License"></a>
   <a href="https://github.com/Nana7mi0721/xiaxiaozhi/releases"><img src="https://img.shields.io/github/v/release/Nana7mi0721/xiaxiaozhi?style=flat-square&amp;color=00a9a5" alt="Release"></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 20+">
+  <img src="https://img.shields.io/badge/node-%3E%3D20.4-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 20.4+">
   <img src="https://img.shields.io/badge/Magpie-Plugin-1677ff?style=flat-square" alt="Magpie Plugin">
 </p>
 
@@ -36,9 +36,9 @@
 
 ### 环境要求
 
-- Windows 10 / 11
-- 已安装 Magpie 桌面端
+- Magpie 桌面端（Windows 10 / 11）
 - 厦小智桌面客户端为可选项：安装后可复用本机登录态并使用本地后端；未安装时插件会自动使用厦小智云端服务
+- 纯云端模式不依赖厦小智桌面客户端，插件核心逻辑跨平台可用
 - 厦大企业用户只需能打开厦门大学统一身份认证页面，无需预先安装或登录厦小智客户端
 
 ### 安装插件
@@ -224,7 +224,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>提示无法连接厦小智本地服务</strong></summary>
+<summary><strong>提示无法连接厦小智服务</strong></summary>
 
 插件不会自动启动厦小智客户端。`backendMode: auto` 下本机服务未运行会自动改用云端服务；若强制 `backendMode: local`，请先手动打开并登录厦小智客户端，或改用 `remote` / `auto`。
 
@@ -254,7 +254,7 @@ flowchart LR
 <details>
 <summary><strong>模型列表为什么是内置列表？</strong></summary>
 
-当本地服务不可用或模型目录接口返回空列表时，插件会回退到内置的 23 个模型快照，并在 Magpie 中标记为回退列表。服务恢复后刷新即可重新读取动态目录。
+当后端服务不可用或模型目录接口返回空列表时，插件会回退到内置的 23 个模型快照，并在 Magpie 中标记为回退列表。服务恢复后刷新即可重新读取动态目录。
 
 </details>
 
@@ -274,7 +274,7 @@ flowchart LR
 
 ## 🛠️ 开发与测试
 
-需要 Node.js 20 或更高版本：
+需要 Node.js 20.4 或更高版本：
 
 ```powershell
 npm test
@@ -295,6 +295,10 @@ npm test
 | `test/` | 100 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 🙏 特别鸣谢
+
+- 南强智枢词元服务平台（[AI 模型聚合统一调用平台 | 东方理工大学](https://token.xmu.edu.cn/)）：本项目使用其提供的模型完成。
 
 ## ⚠️ 免责声明
 

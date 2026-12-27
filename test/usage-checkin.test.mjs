@@ -204,7 +204,7 @@ test("usage hook 读取余额、使用缓存并处理未登录/登录失效/服�
   });
   const unavailable = await unavailableHook(async () => auth);
   assert.equal(unavailable.signIn, "kept");
-  assert.match(unavailable.error, /无法连接厦小智本地服务/);
+  assert.match(unavailable.error, /无法连接厦小智服务/);
   assert.equal(markDownCalls, 1);
 });
 
@@ -624,7 +624,7 @@ test("checkin hook 在不可领取、登录失效、服务不可用和未登录�
     () => downHook(async () => auth),
     (error) =>
       error instanceof BackendUnavailableError &&
-      /无法连接厦小智本地服务/.test(error.userMessage),
+      /无法连接厦小智服务/.test(error.userMessage),
   );
   assert.equal(downBackend.calls.markDown, 1);
 

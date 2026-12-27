@@ -4,9 +4,9 @@
 
 ## 开发环境
 
-- Node.js 20 或更高版本
-- Windows（插件面向厦小智 Windows 桌面客户端）
-- 可选：本地安装 Magpie 与厦小智客户端用于联调
+- Node.js 20.4 或更高版本
+- 插件核心逻辑跨平台可用，纯云端模式不依赖 Windows 或厦小智桌面客户端
+- 可选：本地安装 Magpie 与厦小智客户端用于联调（当前桌面端为 Windows 版本）
 
 ```powershell
 npm test

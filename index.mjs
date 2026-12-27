@@ -136,7 +136,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
         "warn",
         `模型目录刷新失败，使用内置列表：${sanitizeMessage(
           error?.userMessage ?? error?.message,
-          "无法连接厦小智本地服务",
+          "无法连接厦小智服务",
           180,
         )}`,
       );
@@ -165,7 +165,6 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
       provider: PROVIDER,
       methods: createLoginMethods({ backend, options: opts }),
       loader: async (getAuth) => {
-        const auth = await getAuth();
         return createLoaderOptions({
           backend,
           state,

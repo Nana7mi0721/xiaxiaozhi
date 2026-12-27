@@ -53,7 +53,7 @@ export class AuthExpiredError extends AppError {
 
 export class BackendUnavailableError extends AppError {
   constructor(
-    message = "无法连接厦小智本地服务。请先启动厦小智客户端，或检查插件选项 backendURL。",
+    message = "无法连接厦小智服务。请检查网络连接或插件选项 backendURL / remoteBackendURL。",
   ) {
     super({
       message,
@@ -70,7 +70,7 @@ export class ApiError extends AppError {
   constructor({
     status = 502,
     code = "API_ERROR",
-    message = "厦小智本地服务请求失败，请稍后重试。",
+    message = "厦小智服务请求失败，请稍后重试。",
     type = "api_error",
     signIn = "kept",
     raw = null,

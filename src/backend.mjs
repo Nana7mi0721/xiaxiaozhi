@@ -97,7 +97,7 @@ export function createBackendClient({
     try {
       return new URL(joinURL(baseURL, apiPath));
     } catch {
-      throw new BackendUnavailableError("厦小智本地服务地址无效，请检查插件选项 backendURL。");
+      throw new BackendUnavailableError("厦小智服务地址无效，请检查插件选项 backendURL。");
     }
   }
 

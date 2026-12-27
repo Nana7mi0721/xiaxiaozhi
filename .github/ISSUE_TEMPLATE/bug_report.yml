@@ -12,7 +12,7 @@ body:
     attributes:
       label: 问题描述
       description: 简要说明发生了什么。
-      placeholder: 例如：在 Magpie 中选择平台模型后请求失败，提示无法连接本地服务。
+      placeholder: 例如：在 Magpie 中选择平台模型后请求失败，提示无法连接厦小智服务。
     validations:
       required: true
   - type: textarea
@@ -41,7 +41,7 @@ body:
     id: plugin-version
     attributes:
       label: 插件版本
-      placeholder: 0.1.0
+      placeholder: 0.2.0
     validations:
       required: true
   - type: input
@@ -60,7 +60,7 @@ body:
         - 个人套餐模型（lingxi-hangyan-*）
         - 每日签到 / 福利领取
         - 余额 / 用量显示
-        - 本地服务启动
+        - 本地/云端后端连接
         - 安装 / 更新
         - 其他
   - type: textarea

@@ -150,7 +150,7 @@ function unwrapEnvelope(payload) {
     throw new ApiError({
       status: 502,
       code: upper || "API_ERROR",
-      message: extractErrorMessage(payload, "厦小智本地服务返回错误"),
+      message: extractErrorMessage(payload, "厦小智服务返回错误"),
       type: "api_error",
       raw: payload,
     });
@@ -160,7 +160,7 @@ function unwrapEnvelope(payload) {
     throw new ApiError({
       status: 502,
       code: upper || "API_ERROR",
-      message: extractErrorMessage(payload, "厦小智本地服务返回错误"),
+      message: extractErrorMessage(payload, "厦小智服务返回错误"),
       type: "api_error",
       raw: payload,
     });
@@ -193,7 +193,7 @@ export async function parseJsonResponse(response, { authMode = false } = {}) {
       `HTTP_${response.status}`;
     const message = extractErrorMessage(
       payload ?? text,
-      `厦小智本地服务请求失败（HTTP ${response.status}）`,
+      `厦小智服务请求失败（HTTP ${response.status}）`,
     );
     if (AUTH_FAILURE_CODES.has(String(code).trim().toUpperCase())) {
       throw new AuthExpiredError();
@@ -216,7 +216,7 @@ export async function parseJsonResponse(response, { authMode = false } = {}) {
     throw new ApiError({
       status: 502,
       code: "INVALID_RESPONSE",
-      message: "厦小智本地服务返回了无法解析的数据，请稍后重试。",
+      message: "厦小智服务返回了无法解析的数据，请稍后重试。",
     });
   }
   return unwrapEnvelope(payload);
