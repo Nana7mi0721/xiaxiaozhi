@@ -383,6 +383,17 @@ async function finalizeEnterpriseLogin(
   if (!raw) {
     throw new InputError("企业认证未返回登录凭据，请稍后重试。");
   }
+  if (attempt?.attemptId && attempt?.attemptToken) {
+    try {
+      await backend.ackEnterpriseAttempt?.(
+        attempt.attemptId,
+        attempt.attemptToken,
+        { signal },
+      );
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+    }
+  }
   const credentials = normalizeCredentials(
     {
       ...raw,
@@ -506,9 +517,12 @@ async function startSmsLoginServer({ backend, options, signal }) {
       sendHtml(res, renderLoginPage({ nonce, state: stateToken }), nonce);
       return;
     }
+    const isEnterpriseRelay =
+      url.pathname === "/api/desktop/auth/enterprise/oauth/relay";
     if (
       req.method === "GET" &&
-      url.pathname === "/api/desktop/auth/enterprise/oauth/callback"
+      (url.pathname === "/api/desktop/auth/enterprise/oauth/callback" ||
+        isEnterpriseRelay)
     ) {
       const completion =
         url.searchParams.get("completion") ||
@@ -541,16 +555,20 @@ async function startSmsLoginServer({ backend, options, signal }) {
         return;
       }
       if (!safeEqual(givenState, enterprise.state)) {
-        sendHtml(
-          res,
-          renderEnterpriseErrorPage({
+        const relayStateValid =
+          isEnterpriseRelay && /^[A-Za-z0-9_-]{16,128}$/.test(givenState);
+        if (!relayStateValid) {
+          sendHtml(
+            res,
+            renderEnterpriseErrorPage({
+              nonce,
+              state: stateToken,
+              message: "企业登录状态校验失败，请返回登录页重新开始。",
+            }),
             nonce,
-            state: stateToken,
-            message: "企业登录状态校验失败，请返回登录页重新开始。",
-          }),
-          nonce,
-        );
-        return;
+          );
+          return;
+        }
       }
       if (!/^[A-Za-z0-9_-]{20,128}$/.test(completion)) {
         sendHtml(

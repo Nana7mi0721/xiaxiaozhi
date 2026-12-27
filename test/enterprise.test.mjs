@@ -220,6 +220,8 @@ test("backend 企业接口使用云端地址、事务头与加密手机号", asy
       jsonResponse(attemptResponse),
     "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/claim": () =>
       jsonResponse({ code: 200, data: { status: "RESULT_READY", credentials: { accessToken: "a", macKey: "m" } } }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/ack": () =>
+      jsonResponse({ code: 200, data: { acknowledged: true } }),
     "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/phone/sms": () =>
       jsonResponse({ code: 0 }),
     "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/phone/bind-sms": () =>
@@ -280,6 +282,12 @@ test("backend 企业接口使用云端地址、事务头与加密手机号", asy
   const claimCall = calls.find((call) => call.path.endsWith("/claim"));
   assert.equal(claimCall.headers.get("x-fxz-enterprise-attempt"), "attempt-token");
   assert.deepEqual(claimCall.body, { completion: "completion-1", verifier: "verifier-1" });
+
+  const ack = await backend.ackEnterpriseAttempt("attempt-1", "attempt-token");
+  assert.equal(ack.acknowledged, true);
+  const ackCall = calls.find((call) => call.path.endsWith("/ack"));
+  assert.equal(ackCall.headers.get("x-fxz-enterprise-attempt"), "attempt-token");
+  assert.deepEqual(ackCall.body, {});
 
   const smsResult = await backend.sendEnterpriseSmsCode(
     "attempt-1",
@@ -449,6 +457,7 @@ function makeEnterpriseBackend(overrides = {}) {
     organizations: [],
     attempts: [],
     claims: [],
+    acked: [],
     sms: [],
     binds: [],
     currentUser: 0,
@@ -488,6 +497,10 @@ function makeEnterpriseBackend(overrides = {}) {
           displayName: "厦大老师",
         },
       };
+    },
+    ackEnterpriseAttempt: async (attemptId, attemptToken) => {
+      calls.acked.push({ attemptId, attemptToken });
+      return { acknowledged: true };
     },
     sendEnterpriseSmsCode: async (attemptId, attemptToken, phone) => {
       calls.sms.push({ attemptId, attemptToken, phone });
@@ -581,6 +594,98 @@ test("企业登录：跳转厦大认证、回调换票并创建本地令牌", as
     assert.equal(calls.claims[0].attemptToken, "attempt-token");
     assert.equal(calls.currentUser, 1);
     assert.deepEqual(calls.createKey, ["Magpie 插件"]);
+    assert.deepEqual(calls.acked, [
+      { attemptId: "attempt-1", attemptToken: "attempt-token" },
+    ]);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录：ack 失败不影响登录成功", async () => {
+  const { backend, calls } = makeEnterpriseBackend({
+    ackEnterpriseAttempt: async () => {
+      throw new Error("ack unavailable");
+    },
+  });
+  const methods = createLoginMethods({
+    backend,
+    options: {
+      localApiKeyName: "Magpie 插件",
+      enterpriseTenantKeyword: "厦门大学",
+      networkProfile: "school",
+      enterpriseCallbackPorts: [0],
+    },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    const completion = "f".repeat(43);
+    const callback = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${completion}&state=${calls.attempts[0].state}`,
+    );
+    assert.equal(callback.status, 200);
+    assert.match(await callback.text(), /登录成功/);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "enterprise-access");
+    assert.equal(calls.claims.length, 1);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录：云端 /relay 回调使用云端 state 也可完成换票", async () => {
+  const { backend, calls } = makeEnterpriseBackend();
+  const methods = createLoginMethods({
+    backend,
+    options: {
+      localApiKeyName: "Magpie 插件",
+      enterpriseTenantKeyword: "厦门大学",
+      networkProfile: "school",
+      enterpriseCallbackPorts: [0],
+    },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    const completion = "e".repeat(43);
+    const cloudState = "r".repeat(43);
+    assert.notEqual(cloudState, calls.attempts[0].state);
+
+    const invalid = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=`,
+    );
+    assert.equal(invalid.status, 200);
+    assert.match(await invalid.text(), /状态校验失败/);
+
+    const callback = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=${cloudState}`,
+    );
+    assert.equal(callback.status, 200);
+    assert.match(await callback.text(), /登录成功/);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "enterprise-access");
+    assert.equal(calls.claims.length, 1);
+    assert.equal(calls.claims[0].completion, completion);
+    assert.equal(calls.claims[0].attemptToken, "attempt-token");
   } finally {
     controller.abort();
     await callbackPromise.catch(() => {});

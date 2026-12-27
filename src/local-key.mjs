@@ -101,6 +101,20 @@ export async function ensureLocalKey(
       if (error instanceof AuthExpiredError || error instanceof BackendUnavailableError) {
         throw error;
       }
+      if (
+        Number(error?.status ?? 0) === 403 ||
+        String(error?.code ?? "").toUpperCase() === "FORBIDDEN"
+      ) {
+        throw new UpstreamChatError(
+          "当前厦小智账号没有创建本地访问令牌的权限，纯云端模式下无法调用平台模型；请改用厦小智客户端，或联系管理员开通令牌管理权限。",
+          {
+            status: 403,
+            code: "LOCAL_KEY_FORBIDDEN",
+            type: "permission_error",
+            signIn: "kept",
+          },
+        );
+      }
       throw new UpstreamChatError(
         `无法创建厦小智本地访问令牌：${sanitizeMessage(
           error?.userMessage ?? error?.message,

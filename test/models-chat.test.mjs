@@ -760,6 +760,25 @@ test("createChatRuntime 平台流式请求返回标准 SSE", async () => {
   assert.equal(harness.calls.stream[0].payload.stream, true);
 });
 
+test("createChatRuntime 在账号无令牌管理权限时返回明确的权限错误", async () => {
+  const harness = makeChatHarness();
+  harness.backend.createApiKey = async () => {
+    throw Object.assign(new Error("Current user is not allowed to manage API keys."), {
+      status: 403,
+      code: "FORBIDDEN",
+    });
+  };
+  const response = await harness.request({
+    model: "aq-gateway-deepseek-v4-flash_xiamendx",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.status, 403);
+  const payload = await response.json();
+  assert.equal(payload.error.code, "LOCAL_KEY_FORBIDDEN");
+  assert.match(payload.error.message, /没有创建本地访问令牌的权限/);
+  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+});
+
 test("createChatRuntime 在本地令牌 401 时重建令牌并重试一次", async () => {
   const harness = makeChatHarness();
   let attempts = 0;

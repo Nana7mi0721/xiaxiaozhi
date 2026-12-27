@@ -666,6 +666,19 @@ export function createBackendClient({
     );
   }
 
+  async function ackEnterpriseAttempt(attemptId, attemptToken, { signal } = {}) {
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/ack`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: {},
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 10000),
+      },
+    );
+  }
+
   async function sendEnterpriseSmsCode(
     attemptId,
     attemptToken,
@@ -1010,6 +1023,7 @@ export function createBackendClient({
     searchEnterpriseOrganizations,
     createEnterpriseAttempt,
     claimEnterpriseAttempt,
+    ackEnterpriseAttempt,
     sendEnterpriseSmsCode,
     bindEnterprisePhone,
     getEnterpriseResult,
