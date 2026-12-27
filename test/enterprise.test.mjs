@@ -314,6 +314,57 @@ test("backend 企业接口使用云端地址、事务头与加密手机号", asy
   assert.equal(cancel.cancelled, true);
 });
 
+test("backend 云端平台模型网关使用 MAC 签名直连 /v1/fxz/completions", async () => {
+  const { fetchImpl, calls } = makeFetch({
+    "GET /api/desktop/health": () => jsonResponse({ status: "ok" }),
+    "POST fxz.example.com/v1/fxz/completions": () =>
+      jsonResponse({ choices: [{ message: { content: "ok" } }] }),
+  });
+  const backend = createBackendClient({
+    options: resolveOptions(
+      {},
+      {
+        backendMode: "remote",
+        remoteBackendURL: "https://fxz.example.com",
+        autoStartBackend: false,
+      },
+    ),
+    fetchImpl,
+  });
+  await backend.ensureRunning();
+  const credentials = {
+    accessToken: "cloud-access",
+    macKey: "cloud-mac",
+    refreshToken: "cloud-refresh",
+    tenantId: "10",
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    authMode: "LOCAL_SMS",
+  };
+  const body = {
+    model: "aq-gateway-deepseek-v4-flash_xiamendx",
+    conversationId: "magpie-probe-1",
+    messages: [{ role: "user", content: "hi" }],
+  };
+  const block = await backend.chatPlatformCloudBlock(credentials, body);
+  assert.equal(block.status, 200);
+  const stream = await backend.chatPlatformCloudStream(credentials, body);
+  assert.equal(stream.status, 200);
+
+  const blockCall = calls.find((call) => call.path === "/v1/fxz/completions" && call.body.stream === false);
+  assert.equal(blockCall.url.host, "fxz.example.com");
+  assert.equal(blockCall.method, "POST");
+  assert.equal(blockCall.headers.get("x-fxz-auth-access-token"), "cloud-access");
+  assert.equal(blockCall.headers.get("x-fxz-auth-mac-key"), "cloud-mac");
+  assert.match(blockCall.headers.get("authorization"), /^MAC id="cloud-access",nonce=".+",mac=".+"$/);
+  assert.equal(blockCall.headers.has("authorization-bearer"), false);
+  assert.equal(blockCall.body.model, body.model);
+  assert.equal(blockCall.body.conversationId, body.conversationId);
+  assert.deepEqual(blockCall.body.messages, body.messages);
+
+  const streamCall = calls.find((call) => call.path === "/v1/fxz/completions" && call.body.stream === true);
+  assert.equal(streamCall.headers.get("accept"), "text/event-stream");
+});
+
 test("登录页包含厦大企业入口，绑定手机页转义账号名", () => {
   const html = renderLoginPage({ nonce: "nonce-1", state: "state-1" });
   assert.match(html, /厦大企业登录/);

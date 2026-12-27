@@ -402,6 +402,23 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
       conversationId,
       stream,
     });
+    if (backend.mode === "remote") {
+      const response = stream
+        ? await backend.chatPlatformCloudStream(credentials, payload, { signal })
+        : await backend.chatPlatformCloudBlock(credentials, payload, { signal });
+      if (response.status === 401) {
+        await cancelBody(response);
+        throw new AuthExpiredError();
+      }
+      if (!response.ok) throw await readLocalErrorResponse(response);
+      if (stream) {
+        return adaptLocalStreamResponse(response, {
+          requestedModel: route.id,
+          signal,
+        });
+      }
+      return adaptLocalBlockResponse(response, { requestedModel: route.id });
+    }
     const activeKeyState =
       keyState || createKeyState(auth, credentials, state, backend);
     const requestWithKey = async (localKey) =>

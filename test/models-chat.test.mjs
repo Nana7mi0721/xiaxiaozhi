@@ -558,12 +558,15 @@ function makeChatHarness() {
     deleteKey: [],
     block: [],
     stream: [],
+    cloudBlock: [],
+    cloudStream: [],
     hangyan: [],
     getHangyanToken: 0,
     refreshHangyan: 0,
   };
   const backend = {
     baseURL: "http://127.0.0.1:18530",
+    mode: undefined,
     ensureRunning: async () => true,
     createApiKey: async (credentials, name) => {
       calls.createKey.push({ credentials, name });
@@ -582,6 +585,29 @@ function makeChatHarness() {
       calls.stream.push({ key, payload });
       return sseResponse(
         'data: {"choices":[{"delta":{"content":"流式"}}]}\n\n' +
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+          "data: [DONE]\n\n",
+      );
+    },
+    chatPlatformCloudBlock: async (credentials, payload) => {
+      calls.cloudBlock.push({ credentials, payload });
+      return jsonResponse({
+        id: "chatcmpl-cloud",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "云端直连回复", reasoning_content: "云端推理" },
+            finish_reason: "stop",
+          },
+        ],
+      });
+    },
+    chatPlatformCloudStream: async (credentials, payload) => {
+      calls.cloudStream.push({ credentials, payload });
+      return sseResponse(
+        'data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}\n\n' +
+          'data: {"choices":[{"delta":{"reasoning_content":"云端推理"}}]}\n\n' +
+          'data: {"choices":[{"delta":{"content":"云端流式"}}]}\n\n' +
           'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
           "data: [DONE]\n\n",
       );
@@ -777,6 +803,78 @@ test("createChatRuntime 在账号无令牌管理权限时返回明确的权限�
   assert.equal(payload.error.code, "LOCAL_KEY_FORBIDDEN");
   assert.match(payload.error.message, /没有创建本地访问令牌的权限/);
   assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
+});
+
+test("createChatRuntime 云端模式平台模型直连网关且不创建本地令牌", async () => {
+  const harness = makeChatHarness();
+  harness.backend.mode = "remote";
+  const response = await harness.request({
+    model: "aq-gateway-deepseek-v4-flash_xiamendx",
+    messages: [{ role: "user", content: "hi" }],
+    stream: false,
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.choices[0].message.content, "云端直连回复");
+  assert.equal(payload.choices[0].message.reasoning_content, "云端推理");
+  assert.equal(harness.calls.createKey.length, 0);
+  assert.equal(harness.calls.block.length, 0);
+  assert.equal(harness.calls.cloudBlock.length, 1);
+  assert.equal(harness.calls.cloudBlock[0].payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
+  assert.equal(harness.calls.cloudBlock[0].payload.messages.length, 1);
+  assert.equal("stream" in harness.calls.cloudBlock[0].payload, false);
+});
+
+test("createChatRuntime 云端模式平台流式请求直连网关", async () => {
+  const harness = makeChatHarness();
+  harness.backend.mode = "remote";
+  const response = await harness.request(
+    {
+      model: "aq-gateway-deepseek-v4-flash_xiamendx",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+    },
+    { [SESSION_ID_HEADER]: "b".repeat(64) },
+  );
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const data = parseSseData(await response.text());
+  assert.equal(data.at(-1), "[DONE]");
+  const chunks = data.slice(0, -1).map((line) => JSON.parse(line));
+  const combined = chunks
+    .map((chunk) => ({
+      content: chunk.choices[0].delta.content ?? "",
+      reasoning: chunk.choices[0].delta.reasoning_content ?? "",
+    }))
+    .reduce(
+      (acc, item) => ({
+        content: acc.content + item.content,
+        reasoning: acc.reasoning + item.reasoning,
+      }),
+      { content: "", reasoning: "" },
+    );
+  assert.equal(combined.content, "云端流式");
+  assert.equal(combined.reasoning, "云端推理");
+  assert.equal(harness.calls.createKey.length, 0);
+  assert.equal(harness.calls.stream.length, 0);
+  assert.equal(harness.calls.cloudStream.length, 1);
+  assert.equal(harness.calls.cloudStream[0].payload.stream, true);
+});
+
+test("createChatRuntime 云端模式平台模型 401 返回登录失效", async () => {
+  const harness = makeChatHarness();
+  harness.backend.mode = "remote";
+  harness.backend.chatPlatformCloudBlock = async () =>
+    jsonResponse({ error: { message: "登录已失效" } }, 401);
+  const response = await harness.request({
+    model: "aq-gateway-deepseek-v4-flash_xiamendx",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.status, 401);
+  const payload = await response.json();
+  assert.equal(payload.error.code, "TOKEN_EXPIRED");
+  assert.equal(response.headers.get("x-magpie-sign-in"), "expired");
+  assert.equal(harness.calls.createKey.length, 0);
 });
 
 test("createChatRuntime 在本地令牌 401 时重建令牌并重试一次", async () => {

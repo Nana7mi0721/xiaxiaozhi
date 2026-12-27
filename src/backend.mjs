@@ -952,6 +952,28 @@ export function createBackendClient({
     return localChatRequest(PATHS.localBlock, localApiKey, body, "application/json", signal);
   }
 
+  function chatPlatformCloud(credentials, body, { stream = false, signal } = {}) {
+    return macRequestBase({
+      fetchImpl,
+      baseURL: remoteBaseURL,
+      auth: credentials,
+      path: "/v1/fxz/completions",
+      method: "POST",
+      body: { ...body, stream: stream === true },
+      accept: stream ? "text/event-stream" : "application/json",
+      signal,
+      networkProfile: options.networkProfile,
+    });
+  }
+
+  function chatPlatformCloudStream(credentials, body, { signal } = {}) {
+    return chatPlatformCloud(credentials, body, { stream: true, signal });
+  }
+
+  function chatPlatformCloudBlock(credentials, body, { signal } = {}) {
+    return chatPlatformCloud(credentials, body, { stream: false, signal });
+  }
+
   async function localChatRequest(apiPath, localApiKey, body, accept, signal) {
     const url = urlFor(apiPath);
     debugLog("local chat request", { path: apiPath });
@@ -1042,6 +1064,8 @@ export function createBackendClient({
     deleteApiKey,
     chatLocalStream,
     chatLocalBlock,
+    chatPlatformCloudStream,
+    chatPlatformCloudBlock,
     chatHangyan,
   };
 }
