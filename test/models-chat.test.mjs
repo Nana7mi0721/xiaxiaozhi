@@ -495,7 +495,7 @@ test("mapLocalChatError 与 readLocalErrorResponse 映射本地聊天错误", as
 });
 
 test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", async () => {
-  const plugin = await XiaXiaozhiPlugin({}, { autoStartBackend: false });
+  const plugin = await XiaXiaozhiPlugin({}, { autoStartBackend: false, backendMode: "local" });
   const cfg = {};
   await plugin.config(cfg);
   assert.equal(cfg.provider.xiaxiaozhi.name, "厦小智");
