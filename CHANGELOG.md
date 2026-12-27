@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- 登录服务响应统一使用 `Connection: close`，关闭时立即清理空闲连接，修复固定回调端口复用下的 Keep-Alive 跨会话串台与测试死锁
+- 企业 OAuth 回调增加并发互斥、事务快照与取消信号透传
+- `backendMode: auto` 在已安装客户端但关闭自动启动或启动失败时回退云端
+- 远程后端与企业基址强制非回环地址使用 HTTPS，并修复企业短信 `allowMissingData` 透传
+- 企业登录不再吞掉凭据验证 401，补充短信发送冷却表容量清理与登录页占位符安全替换
+- 新增 8 项回归测试，测试总数达到 102 项
+
 ## [0.2.0] - 2026-12-27
 
 ### 新增

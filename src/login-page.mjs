@@ -449,7 +449,7 @@ export function renderEnterprisePhonePage({ nonce, state, displayName = "" }) {
       <div class="done compact">
         <div class="check">✓</div>
         <h2>企业身份认证成功</h2>
-        <p>${name ? `已识别账号：<strong>${escapeHtml(name)}</strong>` : "请绑定手机号以完成厦小智账号开通。"}</p>
+        <p>__ENTERPRISE_ACCOUNT__</p>
       </div>
       <div class="field">
         <label for="bind-phone">手机号</label>
@@ -567,7 +567,13 @@ export function renderEnterprisePhonePage({ nonce, state, displayName = "" }) {
     })();`;
   return shell({ title: "厦小智企业登录 · 绑定手机号", body, script })
     .replaceAll("__NONCE__", nonce)
-    .replaceAll("__STATE__", state);
+    .replaceAll("__STATE__", state)
+    .replaceAll(
+      "__ENTERPRISE_ACCOUNT__",
+      name
+        ? `已识别账号：<strong>${escapeHtml(name)}</strong>`
+        : "请绑定手机号以完成厦小智账号开通。",
+    );
 }
 
 export function renderEnterpriseDonePage({ nonce, accountName = "", title = "登录成功", message = "" }) {
@@ -575,10 +581,13 @@ export function renderEnterpriseDonePage({ nonce, accountName = "", title = "登
       <div class="done">
         <div class="check">✓</div>
         <h2>${escapeHtml(title)}</h2>
-        <p>已登录账号：<strong>${escapeHtml(accountName || "厦小智账号")}</strong></p>
-        <p>${escapeHtml(message || "请关闭此页面并返回 Magpie。")}</p>
+        <p>已登录账号：<strong>__ACCOUNT_NAME__</strong></p>
+        <p>__DONE_MESSAGE__</p>
       </div>`;
-  return shell({ title: "厦小智企业登录", body }).replaceAll("__NONCE__", nonce);
+  return shell({ title: "厦小智企业登录", body })
+    .replaceAll("__NONCE__", nonce)
+    .replaceAll("__ACCOUNT_NAME__", escapeHtml(accountName || "厦小智账号"))
+    .replaceAll("__DONE_MESSAGE__", escapeHtml(message || "请关闭此页面并返回 Magpie。"));
 }
 
 export function renderEnterpriseErrorPage({ nonce, state, message = "" }) {
@@ -586,10 +595,12 @@ export function renderEnterpriseErrorPage({ nonce, state, message = "" }) {
       <div class="done">
         <div class="check error">!</div>
         <h2>企业登录未完成</h2>
-        <p>${escapeHtml(message || "认证未完成，请返回登录页重新开始。")}</p>
+        <p>__ERROR_MESSAGE__</p>
         <p class="more"><a href="/login?state=${encodeURIComponent(state)}">返回登录页</a></p>
       </div>`;
-  return shell({ title: "厦小智企业登录", body }).replaceAll("__NONCE__", nonce);
+  return shell({ title: "厦小智企业登录", body })
+    .replaceAll("__NONCE__", nonce)
+    .replaceAll("__ERROR_MESSAGE__", escapeHtml(message || "认证未完成，请返回登录页重新开始。"));
 }
 
 function escapeHtml(value) {

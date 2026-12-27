@@ -397,11 +397,25 @@ export function createBackendClient({
           }
         }
         if (!options.autoStartBackend) {
+          if (backendMode === "auto" && (await useRemoteBackend(controller.signal))) {
+            return true;
+          }
           throw new BackendUnavailableError(
             "无法连接厦小智本地服务。请先启动厦小智客户端，或在插件选项中开启自动启动。",
           );
         }
-        await startDesktop(controller.signal);
+        try {
+          await startDesktop(controller.signal);
+        } catch (error) {
+          if (
+            backendMode === "auto" &&
+            !controller.signal.aborted &&
+            (await useRemoteBackend(controller.signal))
+          ) {
+            return true;
+          }
+          throw error;
+        }
         try {
           await waitForHealth(controller.signal, 25000);
         } catch (error) {
@@ -570,7 +584,14 @@ export function createBackendClient({
 
   async function enterpriseJson(
     suffix,
-    { method = "POST", body, headers, signal, timeoutMs = requestTimeoutMs } = {},
+    {
+      method = "POST",
+      body,
+      headers,
+      signal,
+      timeoutMs = requestTimeoutMs,
+      allowMissingData = false,
+    } = {},
   ) {
     return plainJson(`${ENTERPRISE_API_PREFIX}${suffix}`, {
       method,
@@ -578,6 +599,7 @@ export function createBackendClient({
       headers,
       signal,
       timeoutMs,
+      allowMissingData,
       targetBaseURL: enterpriseBase(),
     });
   }

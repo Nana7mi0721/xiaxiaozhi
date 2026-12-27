@@ -75,12 +75,12 @@ export function resolveOptions(input = {}, options = {}) {
   const remoteBackendURL = normalizeBackendURL(
     merged.remoteBackendURL,
     DEFAULT_REMOTE_BACKEND_URL,
-    { allowRemote: true },
+    { allowRemote: true, requireHttpsForRemote: true },
   );
   const enterpriseBaseURL = normalizeBackendURL(
     merged.enterpriseBaseURL,
     remoteBackendURL,
-    { allowRemote: true },
+    { allowRemote: true, requireHttpsForRemote: true },
   );
   const enterpriseTenantKeyword =
     typeof merged.enterpriseTenantKeyword === "string" &&

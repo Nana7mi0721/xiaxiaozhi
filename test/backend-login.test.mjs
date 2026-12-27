@@ -365,6 +365,7 @@ test("短信登录本地页面完成状态校验、验证码发送与登录", as
     assert.match(html, /厦小智 × Magpie/);
     assert.match(page.headers.get("content-security-policy"), /script-src 'nonce-/);
     assert.equal(page.headers.get("cache-control"), "no-store");
+    assert.equal(page.headers.get("connection"), "close");
 
     const base = loginUrl.origin;
     const badState = await fetch(`${base}/login?state=wrong`);
@@ -567,6 +568,46 @@ test("短信登录并发提交只调用一次后端登录", async () => {
   } finally {
     controller.abort();
     await callbackPromise.catch(() => {});
+  }
+});
+
+test("连续两次登录会话立即重开同一固定端口不会串台", async () => {
+  const { backend } = makeLoginBackend();
+  const firstMethods = createLoginMethods({
+    backend,
+    options: { localApiKeyName: "Magpie 插件" },
+  });
+  const firstSms = firstMethods.find((method) => method.label.includes("短信"));
+  const firstController = new AbortController();
+  const firstSession = await firstSms.authorize({}, { signal: firstController.signal });
+  const firstUrl = new URL(firstSession.url);
+  const firstCallback = firstSession.callback("", { signal: firstController.signal }).catch(() => {});
+  const firstPage = await fetch(firstUrl);
+  assert.equal(firstPage.status, 200);
+  await firstPage.text();
+  firstController.abort();
+  await firstCallback;
+
+  const secondMethods = createLoginMethods({
+    backend,
+    options: {
+      localApiKeyName: "Magpie 插件",
+      enterpriseCallbackPorts: [Number(firstUrl.port)],
+    },
+  });
+  const secondSms = secondMethods.find((method) => method.label.includes("短信"));
+  const secondController = new AbortController();
+  const secondSession = await secondSms.authorize({}, { signal: secondController.signal });
+  const secondUrl = new URL(secondSession.url);
+  assert.equal(secondUrl.port, firstUrl.port);
+  const secondCallback = secondSession.callback("", { signal: secondController.signal }).catch(() => {});
+  try {
+    const secondPage = await fetch(secondUrl);
+    assert.equal(secondPage.status, 200);
+    assert.match(await secondPage.text(), /厦小智 × Magpie/);
+  } finally {
+    secondController.abort();
+    await secondCallback;
   }
 });
 

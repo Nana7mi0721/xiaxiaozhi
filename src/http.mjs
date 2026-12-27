@@ -25,7 +25,7 @@ export function isLoopbackHost(hostname) {
 export function normalizeBackendURL(
   value,
   fallback = DEFAULT_BACKEND_URL,
-  { allowRemote = false } = {},
+  { allowRemote = false, requireHttpsForRemote = false } = {},
 ) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return fallback;
@@ -34,7 +34,9 @@ export function normalizeBackendURL(
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
       return fallback;
     }
-    if (!allowRemote && !isLoopbackHost(url.hostname)) {
+    const remote = !isLoopbackHost(url.hostname);
+    if (!allowRemote && remote) return fallback;
+    if (allowRemote && remote && requireHttpsForRemote && url.protocol !== "https:") {
       return fallback;
     }
     return url.href.replace(/\/+$/, "");

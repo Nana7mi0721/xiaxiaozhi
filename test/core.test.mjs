@@ -24,6 +24,7 @@ import {
 } from "../src/credentials.mjs";
 import { resolveOptions } from "../src/options.mjs";
 import { AuthExpiredError, sanitizeMessage } from "../src/errors.mjs";
+import { normalizeBackendURL } from "../src/http.mjs";
 import { ensureLocalKey } from "../src/local-key.mjs";
 
 test("createNonce 生成时间戳和 8 位大写十六进制后缀", () => {
@@ -446,6 +447,36 @@ test("resolveOptions 应用默认值、选项覆盖和 Magpie 动态开关", () 
       allowRemoteBackend: true,
     }).backendURL,
     "http://evil.example:18530",
+  );
+});
+
+test("normalizeBackendURL 远程地址可要求 HTTPS 且保留回环 HTTP", () => {
+  assert.equal(
+    normalizeBackendURL("http://evil.example.com", "https://safe.example.com", {
+      allowRemote: true,
+      requireHttpsForRemote: true,
+    }),
+    "https://safe.example.com",
+  );
+  assert.equal(
+    normalizeBackendURL("https://cdn.example.com/", "https://safe.example.com", {
+      allowRemote: true,
+      requireHttpsForRemote: true,
+    }),
+    "https://cdn.example.com",
+  );
+  assert.equal(
+    normalizeBackendURL("http://127.0.0.1:18530/", "https://safe.example.com", {
+      allowRemote: true,
+      requireHttpsForRemote: true,
+    }),
+    "http://127.0.0.1:18530",
+  );
+  assert.equal(
+    normalizeBackendURL("http://evil.example.com", "https://safe.example.com", {
+      allowRemote: true,
+    }),
+    "http://evil.example.com",
   );
 });
 

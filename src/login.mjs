@@ -77,6 +77,7 @@ function securityHeaders(extra = {}) {
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "referrer-policy": "no-referrer",
+    connection: "close",
     ...extra,
   };
 }
@@ -392,18 +393,10 @@ async function finalizeEnterpriseLogin(
       displayName: enterpriseDisplayName(data),
     },
   );
-  let verified;
-  try {
-    verified = await verifyAndEnrich(backend, credentials, {
-      signal,
-      fallbackTenant: attempt?.tenantId,
-    });
-  } catch (error) {
-    if (!(error instanceof AuthExpiredError) || !isCompleteCredentials(credentials)) {
-      throw error;
-    }
-    verified = mergeCurrentUser(credentials, {}, attempt?.tenantId);
-  }
+  const verified = await verifyAndEnrich(backend, credentials, {
+    signal,
+    fallbackTenant: attempt?.tenantId,
+  });
   await attachKeyBestEffort(backend, verified, options, { signal });
   return toAuthSuccess(verified);
 }
@@ -421,6 +414,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
   let resolveResult;
   let rejectResult;
   let timeoutTimer = null;
+  let forceClose = null;
   const sendingPhones = new Set();
   const sendingEnterprisePhones = new Set();
   const callbackPortCandidates = (
@@ -469,7 +463,10 @@ async function startSmsLoginServer({ backend, options, signal }) {
     try {
       server.close();
     } catch {}
-    const forceClose = setTimeout(() => {
+    try {
+      server.closeIdleConnections?.();
+    } catch {}
+    forceClose = setTimeout(() => {
       try {
         server.closeAllConnections?.();
       } catch {}
@@ -487,6 +484,10 @@ async function startSmsLoginServer({ backend, options, signal }) {
   }
 
   async function handle(req, res) {
+    if (closed) {
+      sendText(res, 503, "Login session closed");
+      return;
+    }
     if (!allowedHost(req)) {
       sendText(res, 403, "Forbidden");
       return;
@@ -571,23 +572,37 @@ async function startSmsLoginServer({ backend, options, signal }) {
         );
         return;
       }
+      if (enterpriseInFlight) {
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: "企业认证正在处理中，请勿重复刷新。",
+          }),
+          nonce,
+        );
+        return;
+      }
+      const activeAttempt = enterprise;
       enterpriseInFlight = true;
       try {
         let data = await backend.claimEnterpriseAttempt({
-          attemptId: enterprise.attemptId,
-          attemptToken: enterprise.attemptToken,
+          attemptId: activeAttempt.attemptId,
+          attemptToken: activeAttempt.attemptToken,
           completion,
-          verifier: enterprise.verifier,
+          verifier: activeAttempt.verifier,
+          signal: signal ?? undefined,
         });
         if (needsPhoneBinding(data)) {
-          enterprise.phase = "need_phone";
-          enterprise.displayName = enterpriseDisplayName(data);
+          activeAttempt.phase = "need_phone";
+          activeAttempt.displayName = enterpriseDisplayName(data);
           sendHtml(
             res,
             renderEnterprisePhonePage({
               nonce,
               state: stateToken,
-              displayName: enterprise.displayName,
+              displayName: activeAttempt.displayName,
             }),
             nonce,
           );
@@ -597,21 +612,24 @@ async function startSmsLoginServer({ backend, options, signal }) {
         if (!credentials) {
           try {
             data = await backend.getEnterpriseResult(
-              enterprise.attemptId,
-              enterprise.attemptToken,
+              activeAttempt.attemptId,
+              activeAttempt.attemptToken,
+              { signal: signal ?? undefined },
             );
             credentials = extractEnterpriseCredentials(data);
-          } catch {}
+          } catch (error) {
+            if (isAbortError(error) || signal?.aborted) throw error;
+          }
         }
         if (needsPhoneBinding(data)) {
-          enterprise.phase = "need_phone";
-          enterprise.displayName = enterpriseDisplayName(data);
+          activeAttempt.phase = "need_phone";
+          activeAttempt.displayName = enterpriseDisplayName(data);
           sendHtml(
             res,
             renderEnterprisePhonePage({
               nonce,
               state: stateToken,
-              displayName: enterprise.displayName,
+              displayName: activeAttempt.displayName,
             }),
             nonce,
           );
@@ -632,7 +650,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
         const success = await finalizeEnterpriseLogin({
           backend,
           options,
-          attempt: enterprise,
+          attempt: activeAttempt,
           data,
           signal: signal ?? undefined,
         });
@@ -804,6 +822,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
             phone,
             { signal: signal ?? undefined },
           );
+          if (lastSendByPhone.size > 1000) lastSendByPhone.clear();
           lastSendByPhone.set(`enterprise:${hash}`, Date.now());
           sendJson(res, 200, { ok: true, message: "验证码已发送" });
         } catch (error) {
@@ -998,6 +1017,13 @@ async function startSmsLoginServer({ backend, options, signal }) {
     try {
       socket.destroy();
     } catch {}
+  });
+  server.keepAliveTimeout = 0;
+  server.once("close", () => {
+    if (forceClose) {
+      clearTimeout(forceClose);
+      forceClose = null;
+    }
   });
 
   try {
