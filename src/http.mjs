@@ -12,7 +12,7 @@ import {
   isAuthFailureCode,
 } from "./errors.mjs";
 
-function isLoopbackHost(hostname) {
+export function isLoopbackHost(hostname) {
   const host = String(hostname ?? "")
     .trim()
     .toLowerCase()

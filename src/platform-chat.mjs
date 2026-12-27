@@ -262,10 +262,10 @@ export function mapPlatformChatError(rawMessage, { status = 502 } = {}) {
   const friendly = sanitizeMessage(raw, "厦小智平台模型请求失败，请稍后重试。", 300);
   if (looksLikeInvalidKey(raw) || status === 401) {
     return new UpstreamChatError(
-      "厦小智本地访问令牌无效，请重新登录插件或在厦小智『我的空间 > 令牌管理』检查令牌。",
+      "厦小智登录凭据无效或已过期，请重新登录插件。",
       {
         status: 401,
-        code: "LOCAL_KEY_INVALID",
+        code: "PLATFORM_AUTH_INVALID",
         type: "authentication_error",
         signIn: "kept",
       },

@@ -91,6 +91,40 @@ test("applyMacHeaders 添加必需的客户端头并保留自定义头", () => {
   );
 });
 
+test("applyMacHeaders 仅向回环后端发送 MAC 密钥与刷新令牌", () => {
+  const auth = {
+    accessToken: "access-token",
+    macKey: "secret-mac-key",
+    refreshToken: "refresh-token",
+    tenantId: "10",
+  };
+  const chat = applyMacHeaders({
+    auth,
+    method: "POST",
+    url: "https://fxz.cmfj-ai.com/v1/fxz/completions",
+    includeMacKey: false,
+  });
+  assert.equal(chat.get("x-fxz-auth-access-token"), "access-token");
+  assert.equal(chat.get("x-fxz-auth-mac-key"), null);
+  assert.equal(chat.get("x-fxz-auth-refresh-token"), null);
+
+  const cloudApi = applyMacHeaders({
+    auth,
+    method: "GET",
+    url: "https://fxz.cmfj-ai.com/api/desktop/models/options",
+  });
+  assert.equal(cloudApi.get("x-fxz-auth-mac-key"), "secret-mac-key");
+  assert.equal(cloudApi.get("x-fxz-auth-refresh-token"), null);
+
+  const local = applyMacHeaders({
+    auth,
+    method: "GET",
+    url: "http://127.0.0.1:18530/api/proxy/test",
+  });
+  assert.equal(local.get("x-fxz-auth-mac-key"), "secret-mac-key");
+  assert.equal(local.get("x-fxz-auth-refresh-token"), "refresh-token");
+});
+
 test("applyMacHeaders 在缺少凭据时抛出 AuthExpiredError", () => {
   assert.throws(
     () =>

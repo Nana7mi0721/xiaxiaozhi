@@ -148,7 +148,7 @@ magpie plugin options xiaxiaozhi '{"debug": false}'
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `backendMode` | `auto` | 后端模式：`auto` 本机服务已运行时用本机、否则使用云端；`local` 只用本机；`remote` 只用云端（不会自动启动客户端） |
+| `backendMode` | `auto` | 后端模式：`auto` 本机服务已运行时用本机、否则使用云端；`local` 登录/模型目录/余额等接口只用本机（平台模型对话仍直连云端网关）；`remote` 只用云端（不会自动启动客户端） |
 | `backendURL` | `http://127.0.0.1:18530` | 厦小智本地服务地址 |
 | `remoteBackendURL` | `https://fxz.cmfj-ai.com` | 厦小智云端服务地址，供 `auto` 回退与 `remote` 模式使用 |
 | `enterpriseBaseURL` | 同 `remoteBackendURL` | 企业登录接口基址 |
@@ -190,17 +190,17 @@ flowchart LR
 ```
 
 - **登录**：企业登录通过云端企业认证接口与厦门大学统一身份认证完成，短信登录通过厦小智认证接口完成；本机有客户端时也可直接读取其登录态。
-- **对话**：Magpie 将 OpenAI 兼容请求交给插件自定义 `fetch`，插件按模型前缀路由：平台模型统一使用 MAC 签名直连云端的 `/v1/fxz/completions`（无需本地 API Key），个人套餐模型直连杭研网关。
+- **对话**：Magpie 将 OpenAI 兼容请求交给插件自定义 `fetch`，插件按模型前缀路由：平台模型统一使用 MAC 签名直连云端的 `/v1/fxz/completions`（无需本地 API Key，也不受 `backendMode: local` 影响；本机客户端不提供该接口），个人套餐模型直连杭研网关。
 - **余额 / 签到**：插件调用厦小智活动与账户接口，并在返回 Magpie 前转换为统一用量窗口与签到结果；支持 Magpie 的每日自动签到与立即签到。
 
 ## 🔒 安全与隐私
 
 - 登录凭据仅保存在本机 Magpie 数据目录的 `plugin-auth.json`。
-- 企业登录使用 PKCE（`S256`）与随机 `state` 校验，回调地址固定为 `127.0.0.1` 的已登记端口（`18500`–`18570`）。
+- 企业登录使用 PKCE（`S256`）与随机 `state` 校验，`/callback` 与云端 `/relay` 回调均严格比对本地 PKCE `state`；回调地址固定为 `127.0.0.1` 的已登记端口（`18500`–`18570`）。
 - 手机号使用 RSA 公钥加密后再提交给厦小智服务，错误信息中的 11 位手机号也会脱敏。
 - `backendURL` 默认仅允许回环主机；除非显式配置 `allowRemoteBackend: true`，否则远程 `backendURL` 会回退到默认回环地址。云端地址由独立的 `remoteBackendURL` 控制。
 - 杭研个人套餐网关固定为同源 HTTPS 地址（默认 `https://ai.soho.komect.com`），并拒绝绝对 URL 或跨域路径注入。
-- 接口请求使用 `HMAC-SHA256` MAC 签名，包含随机 nonce 与完整请求路径。
+- 接口请求使用 `HMAC-SHA256` MAC 签名，包含随机 nonce 与完整请求路径；刷新令牌头仅发送给本机回环后端，云端平台模型网关 `/v1/fxz/completions` 不携带 `x-fxz-auth-mac-key` 与 `x-fxz-auth-refresh-token` 明文头（云端 BFF 接口按服务端要求保留 `x-fxz-auth-mac-key`）。
 - 登录页只监听 `127.0.0.1`，并校验随机状态头。
 - 日志只记录脱敏信息，不记录令牌、密钥、手机号或验证码。
 - 如需撤销授权，可在 Magpie 中退出登录。
@@ -292,7 +292,7 @@ npm test
 | `src/checkin.mjs` | 每日福利判断、互斥、并发锁与领取 |
 | `src/usage.mjs` | 余额与用量汇总及单位换算 |
 | `src/models.mjs` | 动态模型目录与内置回退模型 |
-| `test/` | 98 项单元与集成测试 |
+| `test/` | 100 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

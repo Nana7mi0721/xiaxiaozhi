@@ -474,8 +474,10 @@ test("adaptPlatformStreamResponse 对空流和上游错误返回可读错误", a
   );
 });
 
-test("mapPlatformChatError 与 readPlatformErrorResponse 映射本地聊天错误", async () => {
-  assert.equal(mapPlatformChatError("invalid api key", { status: 401 }).code, "LOCAL_KEY_INVALID");
+test("mapPlatformChatError 与 readPlatformErrorResponse 映射平台聊天错误", async () => {
+  const authError = mapPlatformChatError("invalid api key", { status: 401 });
+  assert.equal(authError.code, "PLATFORM_AUTH_INVALID");
+  assert.match(authError.message, /登录凭据无效或已过期/);
   const quota = mapPlatformChatError("活动算力余额不足", { status: 400 });
   assert.equal(quota.code, "quota_exceeded");
   assert.equal(quota.status, 403);
@@ -489,7 +491,7 @@ test("mapPlatformChatError 与 readPlatformErrorResponse 映射本地聊天错�
   const fromResponse = await readPlatformErrorResponse(
     jsonResponse({ message: "invalid api key" }, 401),
   );
-  assert.equal(fromResponse.code, "LOCAL_KEY_INVALID");
+  assert.equal(fromResponse.code, "PLATFORM_AUTH_INVALID");
   assert.equal(fromResponse.status, 401);
   assert.equal(fromResponse.signIn, "kept");
 });

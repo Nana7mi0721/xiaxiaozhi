@@ -213,7 +213,6 @@ function formatHangyanError(rawMessage, status) {
 
 export function createChatRuntime({ backend, state, log = () => {} }) {
   if (!(state.hangyanTokens instanceof Map)) state.hangyanTokens = new Map();
-  if (!(state.localKeys instanceof Map)) state.localKeys = new Map();
 
   function cachePrefix(credentials) {
     return `${credentials.uid || credentials.accountId || "account"}|${backend.baseURL}`;

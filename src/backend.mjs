@@ -725,8 +725,12 @@ export function createBackendClient({
     return isObject(data) ? data : null;
   }
 
-  function chatPlatformCloud(credentials, body, { stream = false, signal } = {}) {
-    return macRequestBase({
+  function chatPlatformCloud(
+    credentials,
+    body,
+    { stream = false, timeoutMs, signal } = {},
+  ) {
+    return macRequest({
       fetchImpl,
       baseURL: remoteBaseURL,
       auth: credentials,
@@ -734,8 +738,10 @@ export function createBackendClient({
       method: "POST",
       body: { ...body, stream: stream === true },
       accept: stream ? "text/event-stream" : "application/json",
+      timeoutMs,
       signal,
       networkProfile: options.networkProfile,
+      includeMacKey: false,
     });
   }
 
@@ -744,7 +750,11 @@ export function createBackendClient({
   }
 
   function chatPlatformCloudBlock(credentials, body, { signal } = {}) {
-    return chatPlatformCloud(credentials, body, { stream: false, signal });
+    return chatPlatformCloud(credentials, body, {
+      stream: false,
+      timeoutMs: Math.max(Number(requestTimeoutMs) || 0, 60_000),
+      signal,
+    });
   }
 
   async function chatHangyan({ url, token, body, stream, signal }) {

@@ -20,10 +20,17 @@
 
 - `backendMode: auto` 仅探测本机已运行的客户端服务，未运行时回退云端；`local` 模式需用户手动启动客户端
 - README 移除顶部 banner 插图并同步当前功能、配置与测试数量说明
-- 测试总数调整为 98 项
+- 测试总数调整为 100 项
+
+### 安全
+
+- 企业 `/relay` 回调收紧为严格校验本地 PKCE `state`，伪造或空白 `state` 一律拒绝（实测线上云端 `/relay` 回传 `state` 与本地 PKCE `state` 一致）
+- 远端请求头最小化：`x-fxz-auth-refresh-token` 仅发送给本机回环后端；`/v1/fxz/completions` 不再发送 `x-fxz-auth-mac-key` 与刷新令牌明文头（云端 BFF 仍按实测要求保留 `x-fxz-auth-mac-key`）
+- 清理「本地访问令牌」残留提示与 `state.localKeys` 死代码，错误码更新为 `PLATFORM_AUTH_INVALID`
 
 ### 修复
 
+- 云端平台模型请求补齐 `x-install-id`，非流式请求增加 60 秒兜底超时；`backendMode: local` 下平台模型仍直连云端网关的行为写入文档
 - 登录服务响应统一使用 `Connection: close`，关闭时立即清理空闲连接，修复固定回调端口复用下的 Keep-Alive 跨会话串台与测试死锁
 - 企业 OAuth 回调增加并发互斥、事务快照与取消信号透传
 - 远程后端与企业基址强制非回环地址使用 HTTPS，并修复企业短信 `allowMissingData` 透传

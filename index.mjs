@@ -73,8 +73,6 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
     checkinLocks: new Map(),
     hangyanTokens: new Map(),
     hangyanTokenInFlight: new Map(),
-    localKeys: new Map(),
-    localKeyInFlight: new Map(),
   };
 
   const log = (level, message) => {

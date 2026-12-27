@@ -7,6 +7,7 @@ import {
   isAbortError,
 } from "./errors.mjs";
 import {
+  isLoopbackHost,
   joinURL,
   normalizeFetchError,
   parseJsonResponse,
@@ -41,6 +42,8 @@ export function applyMacHeaders({
   networkProfile = DEFAULT_NETWORK_PROFILE,
   headers = {},
   now = Date.now(),
+  includeMacKey = true,
+  includeRefreshToken,
 }) {
   if (!auth?.accessToken || !auth?.macKey) {
     throw new AuthExpiredError();
@@ -65,8 +68,14 @@ export function applyMacHeaders({
   out.set("tenantid", tenantId);
   out.set("x-tenant-id", tenantId);
   out.set("x-fxz-auth-access-token", auth.accessToken);
-  out.set("x-fxz-auth-mac-key", auth.macKey);
-  if (auth.refreshToken) out.set("x-fxz-auth-refresh-token", auth.refreshToken);
+  if (includeMacKey) out.set("x-fxz-auth-mac-key", auth.macKey);
+  const sendRefreshToken =
+    typeof includeRefreshToken === "boolean"
+      ? includeRefreshToken
+      : isLoopbackHost(target.hostname);
+  if (sendRefreshToken && auth.refreshToken) {
+    out.set("x-fxz-auth-refresh-token", auth.refreshToken);
+  }
   const expiresMs =
     normalizeExpiryMs(auth.expiresAt) ??
     normalizeExpiryMs(auth.expiresMs ?? auth.expires);
@@ -98,6 +107,8 @@ export async function macRequest({
   signal,
   timeoutMs,
   networkProfile = DEFAULT_NETWORK_PROFILE,
+  includeMacKey = true,
+  includeRefreshToken,
 }) {
   if (!auth?.accessToken || !auth?.macKey) throw new AuthExpiredError();
   let url;
@@ -128,6 +139,8 @@ export async function macRequest({
     accept,
     networkProfile,
     headers: baseHeaders,
+    includeMacKey,
+    includeRefreshToken,
   });
   const timed = withTimeout(signal, timeoutMs);
   try {
@@ -158,6 +171,8 @@ export async function macJson({
   signal,
   timeoutMs = 20000,
   networkProfile = DEFAULT_NETWORK_PROFILE,
+  includeMacKey = true,
+  includeRefreshToken,
 }) {
   const response = await macRequest({
     fetchImpl,
@@ -172,6 +187,8 @@ export async function macJson({
     signal,
     timeoutMs,
     networkProfile,
+    includeMacKey,
+    includeRefreshToken,
   });
   if (response.status === 401 || response.headers.get("x-fxz-auth-failure")) {
     try {

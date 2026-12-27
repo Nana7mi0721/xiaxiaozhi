@@ -332,7 +332,9 @@ test("backend 云端平台模型网关使用 MAC 签名直连 /v1/fxz/completion
   assert.equal(blockCall.url.host, "fxz.example.com");
   assert.equal(blockCall.method, "POST");
   assert.equal(blockCall.headers.get("x-fxz-auth-access-token"), "cloud-access");
-  assert.equal(blockCall.headers.get("x-fxz-auth-mac-key"), "cloud-mac");
+  assert.equal(blockCall.headers.get("x-fxz-auth-mac-key"), null);
+  assert.equal(blockCall.headers.get("x-fxz-auth-refresh-token"), null);
+  assert.ok(blockCall.headers.get("x-install-id"));
   assert.match(blockCall.headers.get("authorization"), /^MAC id="cloud-access",nonce=".+",mac=".+"$/);
   assert.equal(blockCall.headers.has("authorization-bearer"), false);
   assert.equal(blockCall.body.model, body.model);
@@ -341,6 +343,60 @@ test("backend 云端平台模型网关使用 MAC 签名直连 /v1/fxz/completion
 
   const streamCall = calls.find((call) => call.path === "/v1/fxz/completions" && call.body.stream === true);
   assert.equal(streamCall.headers.get("accept"), "text/event-stream");
+  assert.equal(streamCall.headers.get("x-fxz-auth-mac-key"), null);
+  assert.equal(streamCall.headers.get("x-fxz-auth-refresh-token"), null);
+  assert.ok(streamCall.headers.get("x-install-id"));
+});
+
+test("backend 云端平台模型非流式请求带 60 秒兜底超时", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let capturedSignal = null;
+    const fetchImpl = async (_url, init) => {
+      capturedSignal = init.signal;
+      return await new Promise((_resolve, reject) => {
+        if (init.signal.aborted) return reject(init.signal.reason);
+        init.signal.addEventListener(
+          "abort",
+          () => reject(init.signal.reason),
+          { once: true },
+        );
+      });
+    };
+    const backend = createBackendClient({
+      options: resolveOptions(
+        {},
+        {
+          backendMode: "remote",
+          remoteBackendURL: "https://fxz.example.com",
+          requestTimeoutMs: 1000,
+        },
+      ),
+      fetchImpl,
+    });
+    const pending = backend.chatPlatformCloudBlock(
+      { accessToken: "cloud-access", macKey: "cloud-mac", tenantId: "10" },
+      {
+        model: "aq-gateway-deepseek-v4-flash_xiamendx",
+        messages: [{ role: "user", content: "hi" }],
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(capturedSignal);
+    assert.equal(capturedSignal.aborted, false);
+    t.mock.timers.tick(59_000);
+    assert.equal(capturedSignal.aborted, false);
+    t.mock.timers.tick(1_000);
+    assert.equal(capturedSignal.aborted, true);
+    await assert.rejects(
+      () => pending,
+      (error) =>
+        error?.code === "BACKEND_UNAVAILABLE" &&
+        /请求超时/.test(error.userMessage),
+    );
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("登录页包含厦大企业入口，绑定手机页转义账号名", () => {
@@ -600,7 +656,7 @@ test("企业登录：ack 失败不影响登录成功", async () => {
   }
 });
 
-test("企业登录：云端 /relay 回调使用云端 state 也可完成换票", async () => {
+test("企业登录：/relay 回调严格校验 state 并完成换票", async () => {
   const { backend, calls } = makeEnterpriseBackend();
   const methods = createLoginMethods({
     backend,
@@ -621,17 +677,24 @@ test("企业登录：云端 /relay 回调使用云端 state 也可完成换票",
     assert.equal(start.status, 200);
     await start.json();
     const completion = "e".repeat(43);
-    const cloudState = "r".repeat(43);
-    assert.notEqual(cloudState, calls.attempts[0].state);
+    const validState = calls.attempts[0].state;
+    const forgedState = "r".repeat(43);
+    assert.notEqual(forgedState, validState);
 
-    const invalid = await fetch(
+    const empty = await fetch(
       `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=`,
     );
-    assert.equal(invalid.status, 200);
-    assert.match(await invalid.text(), /状态校验失败/);
+    assert.equal(empty.status, 200);
+    assert.match(await empty.text(), /状态校验失败/);
+
+    const forged = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=${forgedState}`,
+    );
+    assert.equal(forged.status, 200);
+    assert.match(await forged.text(), /状态校验失败/);
 
     const callback = await fetch(
-      `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=${cloudState}`,
+      `${url.origin}/api/desktop/auth/enterprise/oauth/relay?completion=${completion}&state=${validState}`,
     );
     assert.equal(callback.status, 200);
     assert.match(await callback.text(), /登录成功/);

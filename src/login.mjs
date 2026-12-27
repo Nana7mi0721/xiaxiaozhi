@@ -534,20 +534,16 @@ async function startSmsLoginServer({ backend, options, signal }) {
         return;
       }
       if (!safeEqual(givenState, enterprise.state)) {
-        const relayStateValid =
-          isEnterpriseRelay && /^[A-Za-z0-9_-]{16,128}$/.test(givenState);
-        if (!relayStateValid) {
-          sendHtml(
-            res,
-            renderEnterpriseErrorPage({
-              nonce,
-              state: stateToken,
-              message: "企业登录状态校验失败，请返回登录页重新开始。",
-            }),
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
             nonce,
-          );
-          return;
-        }
+            state: stateToken,
+            message: "企业登录状态校验失败，请返回登录页重新开始。",
+          }),
+          nonce,
+        );
+        return;
       }
       if (!/^[A-Za-z0-9_-]{20,128}$/.test(completion)) {
         sendHtml(
