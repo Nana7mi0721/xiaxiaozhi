@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-27
+
+### 新增
+
+- 厦大企业网页登录：本地登录页发起 PKCE 企业认证，跳转厦门大学统一身份认证，云端回调至已登记的 `127.0.0.1:18500`–`18570` 端口后换取厦小智登录凭据；首次登录支持手机号绑定
+- 无需安装或启动厦小智客户端：新增 `backendMode`（`auto` / `local` / `remote`），`auto` 模式在本机无客户端时自动使用云端 `https://fxz.cmfj-ai.com`
+- 企业认证接口客户端：企业目录搜索、认证事务创建、claim、短信绑定、结果查询、恢复与取消
+- 新增 `remoteBackendURL`、`enterpriseBaseURL`、`enterpriseTenantKeyword`、`enterpriseTenantId` 配置项
+- 插件图标替换为厦小智应用图标（PNG data URI 与 `icon.svg`）
+- 新增 9 项企业登录与远程模式测试，测试总数达到 94 项
+
+### 变更
+
+- 平台模型、余额、签到、令牌与登录接口统一支持本地/云端双后端
+- 登录页改为「厦大企业登录 / 短信验证码」双标签页
+- README 更新三种登录方式、双后端模式与相关配置说明
+
+### 安全
+
+- 企业登录使用 PKCE S256 与随机 `state`，回调固定为 `127.0.0.1` 本机端口
+- 云端接口请求统一携带桌面客户端请求头，凭据仍只保存在 Magpie 本地
+
 ## [0.1.0] - 2026-12-16
 
 ### 新增
@@ -39,4 +61,5 @@
 - 本地接口使用 HMAC-SHA256 MAC 签名
 - 日志与错误摘要不输出访问令牌、MAC 密钥、手机号或验证码
 
+[0.2.0]: https://github.com/Nana7mi0721/xiaxiaozhi/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Nana7mi0721/xiaxiaozhi/releases/tag/v0.1.0

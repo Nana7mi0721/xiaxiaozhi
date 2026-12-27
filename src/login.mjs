@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import {
   buildAccountId,
   isCompleteCredentials,
@@ -15,7 +16,21 @@ import {
   sanitizeMessage,
 } from "./errors.mjs";
 import { attachLocalKey } from "./local-key.mjs";
-import { renderLoginPage } from "./login-page.mjs";
+import { ENTERPRISE_CALLBACK_PORTS } from "./constants.mjs";
+import {
+  renderEnterpriseDonePage,
+  renderEnterpriseErrorPage,
+  renderEnterprisePhonePage,
+  renderLoginPage,
+} from "./login-page.mjs";
+import {
+  createEnterprisePkce,
+  enterpriseDisplayName,
+  enterpriseStatus,
+  extractEnterpriseCredentials,
+  needsPhoneBinding,
+  normalizeEnterpriseAttempt,
+} from "./enterprise.mjs";
 import { validatePhone } from "./rsa.mjs";
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -39,6 +54,21 @@ function randomHex(bytes) {
 
 function phoneHash(phone) {
   return createHash("sha256").update(String(phone)).digest("hex").slice(0, 16);
+}
+
+function portInUse(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    const finish = (value) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(400);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
 }
 
 function securityHeaders(extra = {}) {
@@ -230,7 +260,7 @@ async function finalizeLocalImport({ backend, options, signal }) {
   const raw = await backend.getLastLogin({ signal });
   if (!raw) {
     throw new InputError(
-      "未找到本机厦小智登录态。请先打开厦小智客户端完成登录，或使用短信验证码登录。",
+      "未找到本机厦小智登录态。请先打开厦小智客户端完成登录，或使用网页登录（厦大企业 / 短信验证码）。",
     );
   }
   const initial = normalizeCredentials(raw);
@@ -308,6 +338,76 @@ async function finalizeSmsLogin({ backend, options, raw, signal }) {
   return toAuthSuccess(verified);
 }
 
+async function resolveEnterpriseTenant(backend, options, { signal } = {}) {
+  const keyword = String(
+    options.enterpriseTenantKeyword || "厦门大学",
+  ).trim();
+  const fallback = {
+    tenantId: String(options.enterpriseTenantId || "10").trim() || "10",
+    tenantName: keyword,
+  };
+  if (typeof backend.searchEnterpriseOrganizations !== "function") return fallback;
+  try {
+    const list = await backend.searchEnterpriseOrganizations({
+      keyword,
+      profile: options.networkProfile,
+      signal,
+    });
+    if (!Array.isArray(list) || !list.length) return fallback;
+    const exact = list.find(
+      (item) =>
+        String(item?.tenantName ?? "").trim() === keyword &&
+        item?.authConfigured !== false,
+    );
+    const configured = list.find((item) => item?.authConfigured === true);
+    const chosen = exact || configured || list[0];
+    const tenantId = String(chosen?.tenantId ?? "").trim();
+    if (!tenantId) return fallback;
+    return {
+      tenantId,
+      tenantName: String(chosen?.tenantName ?? keyword).trim() || keyword,
+    };
+  } catch (error) {
+    if (error instanceof AuthExpiredError || isAbortError(error) || signal?.aborted) {
+      throw error;
+    }
+    return fallback;
+  }
+}
+
+async function finalizeEnterpriseLogin(
+  { backend, options, attempt, data, signal },
+) {
+  const raw = extractEnterpriseCredentials(data);
+  if (!raw) {
+    throw new InputError("企业认证未返回登录凭据，请稍后重试。");
+  }
+  const credentials = normalizeCredentials(
+    {
+      ...raw,
+      tenantId: String(raw.tenantId || attempt?.tenantId || "").trim(),
+    },
+    {
+      tenantId: attempt?.tenantId || "",
+      displayName: enterpriseDisplayName(data),
+    },
+  );
+  let verified;
+  try {
+    verified = await verifyAndEnrich(backend, credentials, {
+      signal,
+      fallbackTenant: attempt?.tenantId,
+    });
+  } catch (error) {
+    if (!(error instanceof AuthExpiredError) || !isCompleteCredentials(credentials)) {
+      throw error;
+    }
+    verified = mergeCurrentUser(credentials, {}, attempt?.tenantId);
+  }
+  await attachKeyBestEffort(backend, verified, options, { signal });
+  return toAuthSuccess(verified);
+}
+
 async function startSmsLoginServer({ backend, options, signal }) {
   const nonce = randomHex(16);
   const stateToken = randomHex(32);
@@ -316,10 +416,21 @@ async function startSmsLoginServer({ backend, options, signal }) {
   let closed = false;
   let settled = false;
   let loginInFlight = false;
+  let enterpriseInFlight = false;
+  let enterprise = null;
   let resolveResult;
   let rejectResult;
   let timeoutTimer = null;
   const sendingPhones = new Set();
+  const sendingEnterprisePhones = new Set();
+  const callbackPortCandidates = (
+    Array.isArray(options.enterpriseCallbackPorts)
+      ? options.enterpriseCallbackPorts
+      : ENTERPRISE_CALLBACK_PORTS
+  )
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value >= 0 && value <= 65535);
+  if (!callbackPortCandidates.length) callbackPortCandidates.push(0);
   const resultPromise = new Promise((resolve, reject) => {
     resolveResult = resolve;
     rejectResult = reject;
@@ -346,6 +457,13 @@ async function startSmsLoginServer({ backend, options, signal }) {
     if (timeoutTimer) {
       clearTimeout(timeoutTimer);
       timeoutTimer = null;
+    }
+    if (enterprise && !settled) {
+      try {
+        void backend
+          .cancelEnterpriseAttempt?.(enterprise.attemptId, enterprise.attemptToken)
+          .catch?.(() => {});
+      } catch {}
     }
     signal?.removeEventListener?.("abort", onAbort);
     try {
@@ -387,6 +505,177 @@ async function startSmsLoginServer({ backend, options, signal }) {
       sendHtml(res, renderLoginPage({ nonce, state: stateToken }), nonce);
       return;
     }
+    if (
+      req.method === "GET" &&
+      url.pathname === "/api/desktop/auth/enterprise/oauth/callback"
+    ) {
+      const completion =
+        url.searchParams.get("completion") ||
+        url.searchParams.get("code") ||
+        "";
+      const givenState = url.searchParams.get("state") || "";
+      const oauthError = url.searchParams.get("error") || "";
+      if (oauthError) {
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: `企业认证未完成：${oauthError}`,
+          }),
+          nonce,
+        );
+        return;
+      }
+      if (!enterprise) {
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: "企业登录事务不存在或已过期，请返回登录页重新开始。",
+          }),
+          nonce,
+        );
+        return;
+      }
+      if (!safeEqual(givenState, enterprise.state)) {
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: "企业登录状态校验失败，请返回登录页重新开始。",
+          }),
+          nonce,
+        );
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{20,128}$/.test(completion)) {
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: "企业认证回调参数无效，请返回登录页重新开始。",
+          }),
+          nonce,
+        );
+        return;
+      }
+      if (settled) {
+        sendHtml(
+          res,
+          renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
+          nonce,
+        );
+        return;
+      }
+      enterpriseInFlight = true;
+      try {
+        let data = await backend.claimEnterpriseAttempt({
+          attemptId: enterprise.attemptId,
+          attemptToken: enterprise.attemptToken,
+          completion,
+          verifier: enterprise.verifier,
+        });
+        if (needsPhoneBinding(data)) {
+          enterprise.phase = "need_phone";
+          enterprise.displayName = enterpriseDisplayName(data);
+          sendHtml(
+            res,
+            renderEnterprisePhonePage({
+              nonce,
+              state: stateToken,
+              displayName: enterprise.displayName,
+            }),
+            nonce,
+          );
+          return;
+        }
+        let credentials = extractEnterpriseCredentials(data);
+        if (!credentials) {
+          try {
+            data = await backend.getEnterpriseResult(
+              enterprise.attemptId,
+              enterprise.attemptToken,
+            );
+            credentials = extractEnterpriseCredentials(data);
+          } catch {}
+        }
+        if (needsPhoneBinding(data)) {
+          enterprise.phase = "need_phone";
+          enterprise.displayName = enterpriseDisplayName(data);
+          sendHtml(
+            res,
+            renderEnterprisePhonePage({
+              nonce,
+              state: stateToken,
+              displayName: enterprise.displayName,
+            }),
+            nonce,
+          );
+          return;
+        }
+        if (!credentials) {
+          sendHtml(
+            res,
+            renderEnterpriseErrorPage({
+              nonce,
+              state: stateToken,
+              message: "企业认证仍在处理中，请稍候返回登录页重试。",
+            }),
+            nonce,
+          );
+          return;
+        }
+        const success = await finalizeEnterpriseLogin({
+          backend,
+          options,
+          attempt: enterprise,
+          data,
+          signal: signal ?? undefined,
+        });
+        settled = true;
+        sendHtml(
+          res,
+          renderEnterpriseDonePage({
+            nonce,
+            accountName: success.displayName || success.accountId,
+          }),
+          nonce,
+        );
+        resolveResult(success);
+        const closer = setTimeout(() => close(), 250);
+        closer.unref?.();
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) {
+          sendHtml(
+            res,
+            renderEnterpriseErrorPage({
+              nonce,
+              state: stateToken,
+              message: "企业登录已取消。",
+            }),
+            nonce,
+          );
+          return;
+        }
+        const mapped = userFacingError(error, "企业登录失败，请稍后重试。");
+        sendHtml(
+          res,
+          renderEnterpriseErrorPage({
+            nonce,
+            state: stateToken,
+            message: mapped.message,
+          }),
+          nonce,
+        );
+      } finally {
+        enterpriseInFlight = false;
+      }
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/favicon.ico") {
       res.writeHead(204, securityHeaders());
       res.end();
@@ -394,7 +683,11 @@ async function startSmsLoginServer({ backend, options, signal }) {
     }
     if (
       req.method === "POST" &&
-      (url.pathname === "/api/send-code" || url.pathname === "/api/login")
+      (url.pathname === "/api/send-code" ||
+        url.pathname === "/api/login" ||
+        url.pathname === "/api/enterprise/start" ||
+        url.pathname === "/api/enterprise/send-code" ||
+        url.pathname === "/api/enterprise/bind-phone")
     ) {
       const headerState = String(req.headers["x-login-state"] ?? "");
       if (!safeEqual(headerState, stateToken)) {
@@ -411,6 +704,192 @@ async function startSmsLoginServer({ backend, options, signal }) {
       }
       if (body.state !== undefined && !safeEqual(body.state, stateToken)) {
         sendJson(res, 403, { ok: false, error: "登录页面状态已失效，请重新发起登录。" });
+        return;
+      }
+      if (url.pathname === "/api/enterprise/start") {
+        if (settled) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
+        if (enterpriseInFlight) {
+          sendJson(res, 409, { ok: false, error: "正在创建企业登录，请稍候。" });
+          return;
+        }
+        if (!callbackPortCandidates.includes(0) && !callbackPortCandidates.includes(port)) {
+          sendJson(res, 503, {
+            ok: false,
+            error:
+              "未找到可用的企业登录回调端口（18500–18570），请关闭占用这些端口的程序后重试。",
+          });
+          return;
+        }
+        enterpriseInFlight = true;
+        try {
+          await backend.ensureRunning({ signal: signal ?? undefined });
+          const tenant = await resolveEnterpriseTenant(backend, options, {
+            signal: signal ?? undefined,
+          });
+          const pkce = createEnterprisePkce();
+          const redirectUri = `http://127.0.0.1:${port}/api/desktop/auth/enterprise/oauth/callback`;
+          const attempt = normalizeEnterpriseAttempt(
+            await backend.createEnterpriseAttempt({
+              tenantId: tenant.tenantId,
+              state: pkce.state,
+              challenge: pkce.challenge,
+              redirectUri,
+              signal: signal ?? undefined,
+            }),
+          );
+          if (enterprise) {
+            try {
+              void backend
+                .cancelEnterpriseAttempt?.(
+                  enterprise.attemptId,
+                  enterprise.attemptToken,
+                )
+                .catch?.(() => {});
+            } catch {}
+          }
+          enterprise = {
+            ...attempt,
+            tenantId: tenant.tenantId,
+            tenantName: tenant.tenantName,
+            verifier: pkce.verifier,
+            state: pkce.state,
+            phase: "waiting",
+          };
+          sendJson(res, 200, {
+            ok: true,
+            authorizeUrl: attempt.authorizeUrl,
+            tenantName: tenant.tenantName,
+          });
+        } catch (error) {
+          const mapped = userFacingError(error, "企业登录启动失败，请稍后重试。");
+          sendJson(res, mapped.status, { ok: false, error: mapped.message });
+        } finally {
+          enterpriseInFlight = false;
+        }
+        return;
+      }
+      if (url.pathname === "/api/enterprise/send-code") {
+        if (!enterprise) {
+          sendJson(res, 400, { ok: false, error: "企业登录事务不存在，请重新开始。" });
+          return;
+        }
+        let phone;
+        try {
+          phone = validatePhone(body.phone);
+        } catch (error) {
+          const mapped = userFacingError(error, "请输入正确的 11 位手机号。");
+          sendJson(res, 400, { ok: false, error: mapped.message });
+          return;
+        }
+        const hash = phoneHash(phone);
+        const last = lastSendByPhone.get(`enterprise:${hash}`) ?? 0;
+        const elapsed = Date.now() - last;
+        if (elapsed < SMS_COOLDOWN_MS) {
+          const wait = Math.ceil((SMS_COOLDOWN_MS - elapsed) / 1000);
+          sendJson(res, 429, { ok: false, error: `请等待 ${wait} 秒后再获取验证码。` });
+          return;
+        }
+        if (sendingEnterprisePhones.has(hash)) {
+          sendJson(res, 429, { ok: false, error: "验证码正在发送，请稍候。" });
+          return;
+        }
+        sendingEnterprisePhones.add(hash);
+        try {
+          await backend.sendEnterpriseSmsCode(
+            enterprise.attemptId,
+            enterprise.attemptToken,
+            phone,
+            { signal: signal ?? undefined },
+          );
+          lastSendByPhone.set(`enterprise:${hash}`, Date.now());
+          sendJson(res, 200, { ok: true, message: "验证码已发送" });
+        } catch (error) {
+          const mapped = userFacingError(error, "验证码发送失败，请稍后重试。");
+          sendJson(res, mapped.status, { ok: false, error: mapped.message });
+        } finally {
+          sendingEnterprisePhones.delete(hash);
+        }
+        return;
+      }
+      if (url.pathname === "/api/enterprise/bind-phone") {
+        if (!enterprise) {
+          sendJson(res, 400, { ok: false, error: "企业登录事务不存在，请重新开始。" });
+          return;
+        }
+        const phone = String(body.phone ?? "").trim();
+        const code = String(body.code ?? "").trim();
+        if (!/^1[3-9]\d{9}$/.test(phone)) {
+          sendJson(res, 400, { ok: false, error: "请输入正确的 11 位手机号。" });
+          return;
+        }
+        if (!/^\d{6}$/.test(code)) {
+          sendJson(res, 400, { ok: false, error: "请输入 6 位短信验证码。" });
+          return;
+        }
+        if (settled) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
+        if (enterpriseInFlight) {
+          sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
+          return;
+        }
+        enterpriseInFlight = true;
+        try {
+          let data = await backend.bindEnterprisePhone(
+            enterprise.attemptId,
+            enterprise.attemptToken,
+            phone,
+            code,
+            { signal: signal ?? undefined },
+          );
+          let credentials = extractEnterpriseCredentials(data);
+          if (!credentials) {
+            try {
+              data = await backend.getEnterpriseResult(
+                enterprise.attemptId,
+                enterprise.attemptToken,
+                { signal: signal ?? undefined },
+              );
+              credentials = extractEnterpriseCredentials(data);
+            } catch {}
+          }
+          if (!credentials) {
+            const status = enterpriseStatus(data);
+            if (status === "NEED_PHONE") {
+              throw new InputError("手机号绑定未完成，请检查验证码后重试。");
+            }
+            throw new InputError("企业认证未返回登录凭据，请稍后重试。");
+          }
+          const success = await finalizeEnterpriseLogin({
+            backend,
+            options,
+            attempt: enterprise,
+            data,
+            signal: signal ?? undefined,
+          });
+          settled = true;
+          sendJson(res, 200, {
+            ok: true,
+            accountId: success.accountId,
+            displayName: success.displayName,
+          });
+          resolveResult(success);
+          const closer = setTimeout(() => close(), 250);
+          closer.unref?.();
+        } catch (error) {
+          if (isAbortError(error) || signal?.aborted) {
+            sendJson(res, 499, { ok: false, error: "登录已取消。" });
+            return;
+          }
+          const mapped = userFacingError(error, "手机号绑定失败，请检查验证码后重试。");
+          sendJson(res, mapped.status, { ok: false, error: mapped.message });
+        } finally {
+          enterpriseInFlight = false;
+        }
         return;
       }
       if (url.pathname === "/api/send-code") {
@@ -522,14 +1001,38 @@ async function startSmsLoginServer({ backend, options, signal }) {
   });
 
   try {
-    await new Promise((resolve, reject) => {
-      const onError = (error) => reject(error);
-      server.once("error", onError);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", onError);
-        resolve();
+    let bound = false;
+    for (const candidate of callbackPortCandidates) {
+      if (candidate === 0) continue;
+      if (await portInUse(candidate)) continue;
+      try {
+        await new Promise((resolve, reject) => {
+          const onError = (error) => {
+            server.off("listening", onListening);
+            reject(error);
+          };
+          const onListening = () => {
+            server.off("error", onError);
+            resolve();
+          };
+          server.once("error", onError);
+          server.once("listening", onListening);
+          server.listen(candidate, "127.0.0.1");
+        });
+        bound = true;
+        break;
+      } catch {}
+    }
+    if (!bound) {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => reject(error);
+        server.once("error", onError);
+        server.listen(0, "127.0.0.1", () => {
+          server.off("error", onError);
+          resolve();
+        });
       });
-    });
+    }
   } catch {
     throw new BackendUnavailableError("无法启动本机登录页面，请重试。");
   }
@@ -547,7 +1050,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
     settled = true;
     resolveResult({
       type: "failed",
-      error: "登录页面已超时，请重新发起短信登录。",
+      error: "登录页面已超时，请重新发起登录。",
     });
     close();
   }, LOGIN_TIMEOUT_MS);
@@ -624,10 +1127,10 @@ export function createLoginMethods({ backend, options }) {
     },
     {
       type: "oauth",
-      label: "短信验证码登录",
+      label: "网页登录（厦大企业 / 短信验证码）",
       labels: {
-        zh: "短信验证码登录",
-        en: "Sign in with SMS code",
+        zh: "网页登录（厦大企业 / 短信验证码）",
+        en: "Web sign-in (XMU enterprise / SMS code)",
       },
       async authorize(_inputs, context = {}) {
         const session = await startSmsLoginServer({
@@ -638,7 +1141,7 @@ export function createLoginMethods({ backend, options }) {
         return {
           url: session.url,
           instructions:
-            "在浏览器打开的本地页面中输入手机号和短信验证码。登录成功后返回 Magpie 即可。",
+            "在浏览器打开的页面中选择「厦大企业登录」完成厦门大学统一身份认证，或使用手机号和短信验证码登录。登录成功后返回 Magpie 即可。",
           method: "auto",
           callback: async (_code, callbackContext = {}) => {
             try {

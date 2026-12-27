@@ -1,0 +1,524 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createBackendClient } from "../src/backend.mjs";
+import { createLoginMethods } from "../src/login.mjs";
+import { resolveOptions } from "../src/options.mjs";
+import {
+  createEnterprisePkce,
+  enterpriseDisplayName,
+  enterpriseStatus,
+  extractEnterpriseCredentials,
+  needsPhoneBinding,
+  normalizeEnterpriseAttempt,
+} from "../src/enterprise.mjs";
+import { renderEnterprisePhonePage, renderLoginPage } from "../src/login-page.mjs";
+
+function jsonResponse(payload, status = 200, headers = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function makeFetch(handlers = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const method = String(init.method ?? "GET").toUpperCase();
+    let body;
+    if (typeof init.body === "string") {
+      try {
+        body = JSON.parse(init.body);
+      } catch {
+        body = init.body;
+      }
+    }
+    const call = { url: parsed, path: parsed.pathname, method, headers: init.headers, body };
+    calls.push(call);
+    const handler =
+      handlers[`${method} ${parsed.host}${parsed.pathname}`] ??
+      handlers[`${method} ${parsed.pathname}`] ??
+      handlers[parsed.pathname];
+    if (!handler) return jsonResponse({ error: "not found" }, 404);
+    return typeof handler === "function" ? handler(call) : handler;
+  };
+  return { fetchImpl, calls };
+}
+
+test("createEnterprisePkce 生成 S256 challenge 与独立 state", () => {
+  const pkce = createEnterprisePkce();
+  assert.match(pkce.verifier, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(pkce.state, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(pkce.challenge, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(pkce.verifier, pkce.state);
+  assert.equal(
+    pkce.challenge,
+    createHash("sha256").update(pkce.verifier).digest("base64url"),
+  );
+});
+
+test("normalizeEnterpriseAttempt 校验登录地址与事务字段", () => {
+  const attempt = normalizeEnterpriseAttempt({
+    attemptId: "attempt-1",
+    attemptToken: "token-1",
+    authorizeUrl: "https://fxz.cmfj-ai.com/auth?state=x",
+    status: "WAITING_AUTH",
+    version: 2,
+    expiresAt: 123,
+    callbackMode: "CLOUD_HTTPS",
+  });
+  assert.equal(attempt.attemptId, "attempt-1");
+  assert.equal(attempt.attemptToken, "token-1");
+  assert.equal(attempt.status, "WAITING_AUTH");
+  assert.equal(attempt.expiresAt, 123);
+
+  assert.throws(
+    () =>
+      normalizeEnterpriseAttempt({
+        attemptId: "a",
+        authorizeUrl: "https://fxz.cmfj-ai.com/auth",
+      }),
+    /登录地址/,
+  );
+  assert.throws(
+    () =>
+      normalizeEnterpriseAttempt({
+        attemptId: "a",
+        attemptToken: "t",
+        authorizeUrl: "http://fxz.cmfj-ai.com/auth",
+      }),
+    /不安全/,
+  );
+  assert.throws(
+    () =>
+      normalizeEnterpriseAttempt({
+        attemptId: "a",
+        attemptToken: "t",
+        authorizeUrl: "https://user:pass@fxz.cmfj-ai.com/auth",
+      }),
+    /不安全/,
+  );
+});
+
+test("extractEnterpriseCredentials 兼容嵌套凭据与手机号绑定状态", () => {
+  const credentials = extractEnterpriseCredentials({
+    status: "RESULT_READY",
+    result: {
+      credentials: {
+        access_token: "access",
+        mac_key: "mac",
+        expires_at: 1893456000,
+        user_id: "1001",
+      },
+      tenantId: "10",
+    },
+  });
+  assert.equal(credentials.access_token, "access");
+  assert.equal(credentials.mac_key, "mac");
+  assert.equal(credentials.tenantId, "10");
+  assert.equal(credentials.loginTenantId, "10");
+  assert.equal(extractEnterpriseCredentials({ status: "NEED_PHONE" }), null);
+
+  assert.equal(needsPhoneBinding({ status: "need_phone" }), true);
+  assert.equal(needsPhoneBinding({ status: "RESULT_READY" }), false);
+  assert.equal(enterpriseStatus({ result: { status: "LOGIN_SUCCEEDED" } }), "LOGIN_SUCCEEDED");
+  assert.equal(
+    enterpriseDisplayName({ data: { displayName: "厦大老师" } }),
+    "厦大老师",
+  );
+  assert.equal(enterpriseDisplayName({ displayName: "厦大老师" }), "厦大老师");
+});
+
+test("backend remote 模式直接使用云端且不启动客户端", async () => {
+  const { fetchImpl, calls } = makeFetch({
+    "GET /api/desktop/health": () => jsonResponse({ status: "ok" }),
+  });
+  let spawns = 0;
+  const backend = createBackendClient({
+    options: resolveOptions(
+      {},
+      {
+        backendMode: "remote",
+        remoteBackendURL: "https://fxz.example.com",
+        autoStartBackend: true,
+      },
+    ),
+    fetchImpl,
+    spawnImpl: () => {
+      spawns += 1;
+      return { on() {}, unref() {} };
+    },
+    fsImpl: {
+      existsSync: () => false,
+      statSync: () => ({ isFile: () => false }),
+      readdirSync: () => [],
+    },
+  });
+  assert.equal(backend.publicBaseURL, "https://fxz.example.com");
+  assert.equal(await backend.ensureRunning(), true);
+  assert.equal(backend.mode, "remote");
+  assert.equal(spawns, 0);
+  const health = calls.find((call) => call.path === "/api/desktop/health");
+  assert.equal(health.url.host, "fxz.example.com");
+  assert.equal(health.headers.get("x-client-type"), "DESKTOP");
+  assert.equal(health.headers.get("x-source-system"), "FXZ-DESKTOP");
+  assert.equal(health.headers.get("x-fxz-network-profile"), "school");
+  assert.ok(health.headers.get("x-install-id"));
+  assert.equal(health.headers.get("request-url"), health.url.href);
+  assert.equal(await backend.getLastLogin(), null);
+});
+
+test("backend auto 模式无客户端时回退云端", async () => {
+  const { fetchImpl, calls } = makeFetch({
+    "GET 127.0.0.1:18530/api/desktop/health": () => {
+      throw new TypeError("fetch failed");
+    },
+    "GET fxz.example.com/api/desktop/health": () => jsonResponse({ status: "ok" }),
+  });
+  const backend = createBackendClient({
+    options: resolveOptions(
+      {},
+      {
+        backendMode: "auto",
+        remoteBackendURL: "https://fxz.example.com",
+        autoStartBackend: true,
+        desktopPath: "D:\\Missing\\fxz",
+      },
+    ),
+    fetchImpl,
+    fsImpl: {
+      existsSync: () => false,
+      statSync: () => ({ isFile: () => false }),
+      readdirSync: () => [],
+    },
+  });
+  assert.equal(backend.publicBaseURL, "https://fxz.example.com");
+  assert.equal(await backend.ensureRunning(), true);
+  assert.equal(backend.mode, "remote");
+  assert.equal(backend.publicBaseURL, "https://fxz.example.com");
+  assert.ok(calls.some((call) => call.url.host === "fxz.example.com"));
+});
+
+test("backend 企业接口使用云端地址、事务头与加密手机号", async () => {
+  const attemptResponse = {
+    code: 200,
+    data: {
+      attemptId: "attempt-1",
+      attemptToken: "attempt-token",
+      authorizeUrl: "https://fxz.example.com/authorize?state=x",
+      status: "WAITING_AUTH",
+      expiresAt: 123,
+    },
+  };
+  const { fetchImpl, calls } = makeFetch({
+    "GET /api/desktop/health": () => jsonResponse({ status: "ok" }),
+    "GET /uni-interface-service/assistant/auth/enterprise/organizations": () =>
+      jsonResponse({ code: 200, data: [{ tenantId: "10", tenantName: "厦门大学", authConfigured: true }] }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts": () =>
+      jsonResponse(attemptResponse),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/claim": () =>
+      jsonResponse({ code: 200, data: { status: "RESULT_READY", credentials: { accessToken: "a", macKey: "m" } } }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/phone/sms": () =>
+      jsonResponse({ code: 0, data: {} }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/phone/bind-sms": () =>
+      jsonResponse({ code: 200, data: { status: "RESULT_READY" } }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/result": () =>
+      jsonResponse({ code: 200, data: { status: "LOGIN_SUCCEEDED" } }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/resume": () =>
+      jsonResponse({ code: 200, data: { status: "RESTART_REQUIRED" } }),
+    "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/cancel": () =>
+      jsonResponse({ code: 200, data: { cancelled: true } }),
+  });
+  const backend = createBackendClient({
+    options: resolveOptions(
+      {},
+      {
+        backendMode: "remote",
+        remoteBackendURL: "https://fxz.example.com",
+        autoStartBackend: false,
+      },
+    ),
+    fetchImpl,
+  });
+  await backend.ensureRunning();
+
+  const organizations = await backend.searchEnterpriseOrganizations({
+    keyword: "厦门大学",
+    profile: "school",
+  });
+  assert.equal(organizations[0].tenantId, "10");
+  const orgCall = calls.find((call) => call.path.endsWith("/organizations"));
+  assert.equal(orgCall.url.searchParams.get("keyword"), "厦门大学");
+  assert.equal(orgCall.url.searchParams.get("profile"), "school");
+  assert.equal(orgCall.url.searchParams.get("page"), "1");
+
+  const attempt = await backend.createEnterpriseAttempt({
+    tenantId: "10",
+    state: "state-1",
+    challenge: "challenge-1",
+    redirectUri: "http://127.0.0.1:18520/api/desktop/auth/enterprise/oauth/callback",
+  });
+  assert.equal(attempt.attemptId, "attempt-1");
+  const attemptCall = calls.find((call) => call.path.endsWith("/desktop/attempts"));
+  assert.deepEqual(attemptCall.body, {
+    tenantId: "10",
+    state: "state-1",
+    challenge: "challenge-1",
+    redirectUri: "http://127.0.0.1:18520/api/desktop/auth/enterprise/oauth/callback",
+  });
+  assert.equal(attemptCall.headers.get("x-client-type"), "DESKTOP");
+
+  const claim = await backend.claimEnterpriseAttempt({
+    attemptId: "attempt-1",
+    attemptToken: "attempt-token",
+    completion: "completion-1",
+    verifier: "verifier-1",
+  });
+  assert.equal(claim.status, "RESULT_READY");
+  const claimCall = calls.find((call) => call.path.endsWith("/claim"));
+  assert.equal(claimCall.headers.get("x-fxz-enterprise-attempt"), "attempt-token");
+  assert.deepEqual(claimCall.body, { completion: "completion-1", verifier: "verifier-1" });
+
+  await backend.sendEnterpriseSmsCode("attempt-1", "attempt-token", "13800138000");
+  const smsCall = calls.find((call) => call.path.endsWith("/phone/sms"));
+  assert.equal(Buffer.from(smsCall.body.phone, "base64").length, 128);
+  assert.equal(smsCall.body.clientType, "DESKTOP");
+  assert.equal(smsCall.headers.get("x-fxz-enterprise-attempt"), "attempt-token");
+
+  await backend.bindEnterprisePhone("attempt-1", "attempt-token", "13800138000", "123456");
+  const bindCall = calls.find((call) => call.path.endsWith("/phone/bind-sms"));
+  assert.equal(bindCall.body.smsCode, "123456");
+  assert.equal(bindCall.body.loginType, "SMS");
+  assert.equal(Buffer.from(bindCall.body.phone, "base64").length, 128);
+
+  const result = await backend.getEnterpriseResult("attempt-1", "attempt-token");
+  assert.equal(result.status, "LOGIN_SUCCEEDED");
+  const resume = await backend.resumeEnterpriseAttempt("attempt-1", "attempt-token");
+  assert.equal(resume.status, "RESTART_REQUIRED");
+  const cancel = await backend.cancelEnterpriseAttempt("attempt-1", "attempt-token");
+  assert.equal(cancel.cancelled, true);
+});
+
+test("登录页包含厦大企业入口，绑定手机页转义账号名", () => {
+  const html = renderLoginPage({ nonce: "nonce-1", state: "state-1" });
+  assert.match(html, /厦大企业登录/);
+  assert.match(html, /\/api\/enterprise\/start/);
+  assert.match(html, /厦门大学统一身份认证/);
+  assert.match(html, /短信验证码/);
+
+  const phonePage = renderEnterprisePhonePage({
+    nonce: "nonce-1",
+    state: "state-1",
+    displayName: "<厦大老师>",
+  });
+  assert.match(phonePage, /&lt;厦大老师&gt;/);
+  assert.match(phonePage, /\/api\/enterprise\/send-code/);
+  assert.match(phonePage, /\/api\/enterprise\/bind-phone/);
+});
+
+function makeEnterpriseBackend(overrides = {}) {
+  const calls = {
+    organizations: [],
+    attempts: [],
+    claims: [],
+    sms: [],
+    binds: [],
+    currentUser: 0,
+    createKey: [],
+    cancelled: [],
+  };
+  const backend = {
+    baseURL: "https://fxz.example.com",
+    ensureRunning: async () => true,
+    searchEnterpriseOrganizations: async (query) => {
+      calls.organizations.push(query);
+      return [{ tenantId: "10", tenantName: "厦门大学", authConfigured: true }];
+    },
+    createEnterpriseAttempt: async (args) => {
+      calls.attempts.push(args);
+      return {
+        attemptId: "attempt-1",
+        attemptToken: "attempt-token",
+        authorizeUrl: "https://fxz.example.com/authorize?state=cloud",
+        status: "WAITING_AUTH",
+        expiresAt: Date.now() + 600000,
+        version: "1",
+        callbackMode: "CLOUD_HTTPS",
+      };
+    },
+    claimEnterpriseAttempt: async (args) => {
+      calls.claims.push(args);
+      return {
+        status: "RESULT_READY",
+        credentials: {
+          accessToken: "enterprise-access",
+          macKey: "enterprise-mac",
+          refreshToken: "enterprise-refresh",
+          expiresAt: new Date(Date.now() + 3600000).toISOString(),
+          userId: "2002",
+          tenantId: "10",
+          displayName: "厦大老师",
+        },
+      };
+    },
+    sendEnterpriseSmsCode: async (attemptId, attemptToken, phone) => {
+      calls.sms.push({ attemptId, attemptToken, phone });
+      return {};
+    },
+    bindEnterprisePhone: async (attemptId, attemptToken, phone, code) => {
+      calls.binds.push({ attemptId, attemptToken, phone, code });
+      return {
+        status: "RESULT_READY",
+        credentials: {
+          accessToken: "enterprise-access",
+          macKey: "enterprise-mac",
+          refreshToken: "enterprise-refresh",
+          expiresAt: new Date(Date.now() + 3600000).toISOString(),
+          userId: "2002",
+          tenantId: "10",
+          displayName: "厦大老师",
+        },
+      };
+    },
+    getEnterpriseResult: async () => ({ status: "LOGIN_SUCCEEDED" }),
+    cancelEnterpriseAttempt: async (attemptId, attemptToken) => {
+      calls.cancelled.push({ attemptId, attemptToken });
+      return { cancelled: true };
+    },
+    getCurrentUser: async () => {
+      calls.currentUser += 1;
+      return { userId: "2002", displayName: "厦大老师", tenantId: "10" };
+    },
+    createApiKey: async (_credentials, name) => {
+      calls.createKey.push(name);
+      return { key: "enterprise-key", id: "11" };
+    },
+    ...overrides,
+  };
+  return { backend, calls };
+}
+
+async function startEnterpriseLogin(methods) {
+  const method = methods.find((item) => item.label.includes("企业"));
+  const controller = new AbortController();
+  const session = await method.authorize({}, { signal: controller.signal });
+  const url = new URL(session.url);
+  const state = url.searchParams.get("state");
+  const callbackPromise = session.callback("", {});
+  return { session, url, state, controller, callbackPromise };
+}
+
+test("企业登录：跳转厦大认证、回调换票并创建本地令牌", async () => {
+  const { backend, calls } = makeEnterpriseBackend();
+  const methods = createLoginMethods({
+    backend,
+    options: { localApiKeyName: "Magpie 插件", enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    const startPayload = await start.json();
+    assert.equal(startPayload.ok, true);
+    assert.equal(startPayload.authorizeUrl, "https://fxz.example.com/authorize?state=cloud");
+    assert.equal(startPayload.tenantName, "厦门大学");
+    assert.equal(calls.attempts.length, 1);
+    const redirectUri = new URL(calls.attempts[0].redirectUri);
+    assert.equal(redirectUri.hostname, "127.0.0.1");
+    assert.equal(redirectUri.port, url.port);
+    assert.equal(calls.attempts[0].tenantId, "10");
+
+    const completion = "c".repeat(43);
+    const callback = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${completion}&state=${calls.attempts[0].state}`,
+    );
+    assert.equal(callback.status, 200);
+    const html = await callback.text();
+    assert.match(html, /登录成功/);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "enterprise-access");
+    assert.equal(result.macKey, "enterprise-mac");
+    assert.equal(result.uid, "2002");
+    assert.equal(result.displayName, "厦大老师");
+    assert.equal(result.localApiKey, "enterprise-key");
+    assert.equal(result.localApiKeyId, "11");
+    assert.equal(calls.claims.length, 1);
+    assert.equal(calls.claims[0].completion, completion);
+    assert.equal(calls.claims[0].attemptToken, "attempt-token");
+    assert.equal(calls.currentUser, 1);
+    assert.deepEqual(calls.createKey, ["Magpie 插件"]);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录 NEED_PHONE 时通过短信绑定手机号完成登录", async () => {
+  const { backend, calls } = makeEnterpriseBackend({
+    claimEnterpriseAttempt: async () => ({
+      status: "NEED_PHONE",
+      displayName: "厦大老师",
+    }),
+  });
+  const methods = createLoginMethods({
+    backend,
+    options: { localApiKeyName: "Magpie 插件", enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+
+    const completion = "d".repeat(43);
+    const callback = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${completion}&state=${calls.attempts[0].state}`,
+    );
+    assert.equal(callback.status, 200);
+    const phonePage = await callback.text();
+    assert.match(phonePage, /绑定手机号/);
+
+    const smsResponse = await fetch(`${url.origin}/api/enterprise/send-code`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ phone: "13800138000", state }),
+    });
+    assert.equal(smsResponse.status, 200);
+    assert.deepEqual(await smsResponse.json(), { ok: true, message: "验证码已发送" });
+    assert.equal(calls.sms.length, 1);
+    assert.equal(calls.sms[0].attemptId, "attempt-1");
+    assert.equal(calls.sms[0].attemptToken, "attempt-token");
+
+    const bindResponse = await fetch(`${url.origin}/api/enterprise/bind-phone`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ phone: "13800138000", code: "123456", state }),
+    });
+    assert.equal(bindResponse.status, 200);
+    const bindPayload = await bindResponse.json();
+    assert.equal(bindPayload.ok, true);
+    assert.equal(bindPayload.displayName, "厦大老师");
+    assert.equal(calls.binds.length, 1);
+    assert.equal(calls.binds[0].code, "123456");
+
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "enterprise-access");
+    assert.equal(calls.currentUser, 1);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});

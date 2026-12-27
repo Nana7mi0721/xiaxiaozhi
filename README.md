@@ -11,27 +11,27 @@
 </p>
 
 <p align="center">
-  将厦小智（XiaXiaoZhi / FuXiaoZhi）接入 Magpie 的本地反代插件<br>
-  账号登录 · 模型对话 · 每日签到 · 余额显示
+  将厦小智（XiaXiaoZhi / FuXiaoZhi）接入 Magpie 的反代插件<br>
+  厦大企业网页登录 · 模型对话 · 每日签到 · 余额显示
 </p>
 
 ---
 
 ## ✨ 项目简介
 
-厦小智 Magpie 插件通过本机厦小智桌面客户端的本地服务，把厦小智的模型与账号能力接入 Magpie：复用现有登录态或使用短信验证码登录，在 Magpie 中直接选择模型对话，并查看活动算力余额、月度 Token 额度与个人套餐算力豆，一键领取每日福利。
+厦小智 Magpie 插件把厦小智的模型与账号能力接入 Magpie：既可以使用本机厦小智客户端的登录态，也可以在浏览器中通过厦门大学统一身份认证或手机号短信验证码登录，在 Magpie 中直接选择模型对话，并查看活动算力余额、月度 Token 额度与个人套餐算力豆，一键领取每日福利。
 
-插件默认只监听或连接本机回环地址，登录凭据保存在 Magpie 自己的数据目录中，不修改厦小智客户端数据库，也不会把凭据发送到第三方。
+插件同时支持本地与云端两种后端，并通过 `backendMode` 选择：默认 `auto` 会在本机安装并运行厦小智客户端时优先走本地服务，未安装客户端时自动使用厦小智云端服务 `https://fxz.cmfj-ai.com`；企业网页登录与模型反代均可在云端模式下工作。登录凭据保存在 Magpie 自己的数据目录中，不修改厦小智客户端数据库，也不会把凭据发送给第三方。
 
 ## 🧩 功能特性
 
 | 能力 | 说明 |
 | --- | --- |
-| 🔐 双登录方式 | 读取本机厦小智客户端登录态，或通过仅监听 `127.0.0.1` 的本地页面使用手机号 + 短信验证码登录 |
-| 💬 OpenAI 兼容对话 | 平台模型经本地聊天链路转发，个人套餐模型直连杭研网关；支持流式输出、图片输入与工具调用 |
+| 🔐 三种登录方式 | 厦大企业网页登录（统一身份认证）、短信验证码登录、读取本机客户端登录态；前两种无需安装或启动客户端 |
+| 💬 OpenAI 兼容对话 | 平台模型经厦小智聊天链路转发，个人套餐模型直连杭研网关；支持流式输出、图片输入与工具调用 |
 | 🎁 每日签到 | 自动判定新人福利 / 每日福利状态，处理同日互斥与并发锁，并返回上海时区次日零点重置时间 |
 | 📊 余额与用量 | 展示活动赠送算力、月度 Token 额度、个人套餐算力豆，以及累计领取和已用数量 |
-| 🚀 本地服务管理 | 自动探测 `http://127.0.0.1:18530`，未运行时自动以 `--hidden` 启动厦小智客户端 |
+| 🚀 双后端 / 三档模式 | 默认 `auto`：优先本机 `127.0.0.1:18530`，未安装客户端时自动切换云端 `https://fxz.cmfj-ai.com`；也可强制 `local` 或 `remote` |
 | 🛡️ 隐私优先 | 凭据仅保存在 Magpie 的 `plugin-auth.json`；日志不输出令牌、MAC 密钥、手机号或验证码 |
 
 ## 🚀 快速开始
@@ -40,8 +40,8 @@
 
 - Windows 10 / 11
 - 已安装 Magpie 桌面端
-- 已安装厦小智桌面客户端，默认路径为 `D:\Program\fxz-desktop-xiaxiaozhi`，可通过配置覆盖
-- 首次使用前，建议先打开厦小智客户端并完成登录
+- 厦小智桌面客户端为可选项：安装后可复用本机登录态并使用本地后端；未安装时插件会自动使用厦小智云端服务
+- 厦大企业用户只需能打开厦门大学统一身份认证页面，无需预先安装或登录厦小智客户端
 
 ### 安装插件
 
@@ -67,8 +67,9 @@ magpie plugin login xiaxiaozhi
 
 也可以在 Magpie 桌面端的供应商 / Providers 页面找到「厦小智」并登录：
 
-1. **读取本机厦小智登录态**：复用已经登录的厦小智客户端账号，适合客户端已登录的情况。
-2. **短信验证码登录**：Magpie 会打开一个仅监听 `127.0.0.1` 的本地登录页，输入手机号和验证码即可。
+1. **厦大企业网页登录**：选择「网页登录（厦大企业 / 短信验证码）」→「前往厦门大学统一身份认证」，在浏览器中完成学校登录。首次使用可能需要绑定手机号。全程无需安装或启动厦小智客户端。
+2. **短信验证码登录**：同一网页登录页切换到「短信验证码」标签，输入手机号和验证码即可。
+3. **读取本机厦小智登录态**：复用已经登录的厦小智客户端账号，适合客户端已登录的情况。
 
 ### 选择模型
 
@@ -84,7 +85,8 @@ xiaxiaozhi/aq-gateway-deepseek-v4-flash_xiamendx
 
 ### 登录与会话
 
-- 短信登录成功后，登录凭据只写入本机 Magpie 的 `plugin-auth.json`，不会写入厦小智数据库。
+- **厦大企业网页登录**：插件生成 PKCE 校验参数，向厦小智云端创建企业认证事务，再跳转厦门大学统一身份认证；学校认证完成后由云端回调本机 `127.0.0.1` 登录页（使用 `18500`–`18570` 中已登记的端口），插件换取厦小智登录凭据。首次登录若云端要求绑定手机号，页面会引导完成短信验证。
+- 企业登录与短信登录成功后，登录凭据只写入本机 Magpie 的 `plugin-auth.json`，不会写入厦小智数据库。
 - 为调用平台模型，插件会在厦小智「我的空间 › 令牌管理」中自动创建一个名为 `Magpie 插件` 的本地令牌，并保存在 Magpie 的账号凭据中。
 - 若该令牌被手动删除，插件下次调用平台模型时会尝试重新创建。
 - 登录页与插件日志均不会输出访问令牌、MAC 密钥、手机号或验证码。
@@ -114,12 +116,12 @@ Magpie 会通过插件的 `usage` 钩子显示以下信息：
 
 | 类型 | 模型 ID | 上游链路 | 能力与限制 |
 | --- | --- | --- | --- |
-| 平台模型 | `aq-gateway-*` | 厦小智本地 `/api/local/chat/stream`、`/api/local/chat/block` | 消耗活动赠送算力；支持图片；不提供标准工具调用与 reasoning 字段；通过 `conversationId` 维护上下文 |
+| 平台模型 | `aq-gateway-*` | 厦小智本机或云端 `/api/local/chat/stream`、`/api/local/chat/block` | 消耗活动赠送算力；支持图片；不提供标准工具调用与 reasoning 字段；通过 `conversationId` 维护上下文 |
 | 个人套餐模型 | `lingxi-hangyan-*` | 杭研 OpenAI 兼容网关，默认 `https://ai.soho.komect.com/ai/llm/gw/v1/chat/completions` | 消耗个人套餐算力豆；支持流式输出、标准工具调用与多模态（按模型目录标记） |
 
-平台模型使用厦小智桌面端自己的本地聊天链路，因此：
+平台模型使用厦小智自己的聊天链路，因此：
 
-- 请求会按会话 ID 映射为 `conversationId`（`magpie-s-<32位hex>`，由 Magpie 会话 ID 的 SHA-256 派生），只向本地接口发送当前轮的 `system` 和最新用户消息；历史上下文由本地会话保存。
+- 请求会按会话 ID 映射为 `conversationId`（`magpie-s-<32位hex>`，由 Magpie 会话 ID 的 SHA-256 派生），只向厦小智聊天链路发送当前轮的 `system` 和最新用户消息；历史上下文由厦小智会话保存。
 - 标准 `tools`、`tool_choice` 等字段会被移除；`tool` 角色消息会转换为用户消息中的工具结果文本。
 - 若上游返回空内容，插件会返回可读错误或流式提示，而不是静默结束。
 
@@ -147,20 +149,30 @@ magpie plugin options xiaxiaozhi '{"auto_start": true, "debug": false}'
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
+| `backendMode` | `auto` | 后端模式：`auto` 优先本机、无客户端时使用云端；`local` 只用本机；`remote` 只用云端 |
 | `backendURL` | `http://127.0.0.1:18530` | 厦小智本地服务地址 |
-| `allowRemoteBackend` | `false` | 默认仅允许 `127.0.0.1`、`localhost`、`::1`；设为 `true` 才允许远程 `backendURL` |
+| `remoteBackendURL` | `https://fxz.cmfj-ai.com` | 厦小智云端服务地址，供 `auto` 回退与 `remote` 模式使用 |
+| `enterpriseBaseURL` | 同 `remoteBackendURL` | 企业登录接口基址 |
+| `enterpriseTenantKeyword` | `厦门大学` | 企业目录搜索关键词 |
+| `enterpriseTenantId` | `10` | 搜索失败时回退使用的企业租户 ID |
+| `allowRemoteBackend` | `false` | 仅控制 `backendURL` 是否允许非回环地址；`remoteBackendURL` 默认可为 HTTPS 云端 |
 | `desktopPath` | `D:\Program\fxz-desktop-xiaxiaozhi` | 厦小智客户端安装目录；也支持环境变量 `FXZ_DESKTOP_PATH`、`XIAXIAOZHI_HOME` |
-| `autoStartBackend` | `true` | 是否自动启动本地后端 |
-| `networkProfile` | `school` | 登录时使用的网络配置标识 |
+| `autoStartBackend` | `true` | `local` / `auto` 模式下是否自动启动本地后端 |
+| `networkProfile` | `school` | 登录与接口请求使用的网络配置标识 |
 | `localApiKeyName` | `Magpie 插件` | 在厦小智中创建的本地令牌名称 |
 | `usageCacheMs` | `20000` | 余额缓存时间（毫秒） |
 | `catalogCacheMs` | `300000` | 模型目录缓存时间（毫秒） |
-| `requestTimeoutMs` | `20000` | 本地服务请求超时（毫秒） |
+| `requestTimeoutMs` | `20000` | 服务请求超时（毫秒） |
 | `debug` | `false` | 是否输出调试日志 |
 
 ```json
 {
+  "backendMode": "auto",
   "backendURL": "http://127.0.0.1:18530",
+  "remoteBackendURL": "https://fxz.cmfj-ai.com",
+  "enterpriseBaseURL": "https://fxz.cmfj-ai.com",
+  "enterpriseTenantKeyword": "厦门大学",
+  "enterpriseTenantId": "10",
   "allowRemoteBackend": false,
   "desktopPath": "D:\\Program\\fxz-desktop-xiaxiaozhi",
   "autoStartBackend": true,
@@ -177,21 +189,23 @@ magpie plugin options xiaxiaozhi '{"auto_start": true, "debug": false}'
 ```mermaid
 flowchart LR
   Agent["Agent / Magpie"] --> Plugin["厦小智插件<br/>OpenAI 兼容 fetch"]
-  Plugin -->|"平台模型 aq-gateway-*"| Local["厦小智本地服务<br/>127.0.0.1:18530"]
+  Plugin -->|"auto：本机可用"| Local["厦小智本地服务<br/>127.0.0.1:18530"]
+  Plugin -->|"auto：无客户端 / remote"| Cloud["厦小智云端<br/>fxz.cmfj-ai.com"]
   Plugin -->|"个人套餐 lingxi-hangyan-*"| Hangyan["杭研 OpenAI 兼容网关"]
-  Plugin -->|"usage / checkin"| Local
   Local --> Client["厦小智桌面客户端"]
+  Cloud --> Enterprise["厦门大学统一身份认证"]
 ```
 
-- **登录**：插件通过本机 MAC 签名接口读取登录态、发送短信验证码并完成登录。
-- **对话**：Magpie 将 OpenAI 兼容请求交给插件自定义 `fetch`，插件按模型前缀路由到本地聊天接口或杭研网关。
+- **登录**：企业登录通过云端企业认证接口与厦门大学统一身份认证完成，短信登录通过厦小智认证接口完成；本机有客户端时也可直接读取其登录态。
+- **对话**：Magpie 将 OpenAI 兼容请求交给插件自定义 `fetch`，插件按模型前缀路由到厦小智聊天链路或杭研网关；厦小智链路在本机可用时走本地服务，否则走云端。
 - **余额 / 签到**：插件调用厦小智活动与账户接口，并在返回 Magpie 前转换为统一用量窗口与签到结果。
 
 ## 🔒 安全与隐私
 
 - 登录凭据仅保存在本机 Magpie 数据目录的 `plugin-auth.json`。
-- 手机号使用 RSA 公钥加密后再提交给本地服务，错误信息中的 11 位手机号也会脱敏。
-- 本地服务地址默认仅允许回环主机；除非显式配置 `allowRemoteBackend: true`，否则远程 `backendURL` 会回退到默认回环地址。
+- 企业登录使用 PKCE（`S256`）与随机 `state` 校验，回调地址固定为 `127.0.0.1` 的已登记端口（`18500`–`18570`）。
+- 手机号使用 RSA 公钥加密后再提交给厦小智服务，错误信息中的 11 位手机号也会脱敏。
+- `backendURL` 默认仅允许回环主机；除非显式配置 `allowRemoteBackend: true`，否则远程 `backendURL` 会回退到默认回环地址。云端地址由独立的 `remoteBackendURL` 控制。
 - 杭研个人套餐网关固定为同源 HTTPS 地址（默认 `https://ai.soho.komect.com`），并拒绝绝对 URL 或跨域路径注入。
 - 本地接口请求使用 `HMAC-SHA256` MAC 签名，包含随机 nonce 与完整请求路径。
 - 登录页只监听 `127.0.0.1`，并校验随机状态头。
@@ -203,9 +217,23 @@ flowchart LR
 ## ❓ 常见问题
 
 <details>
+<summary><strong>没有安装厦小智客户端，可以使用吗？</strong></summary>
+
+可以。默认 `backendMode: auto`，插件检测不到本机客户端时会使用云端 `https://fxz.cmfj-ai.com`；也可以在配置中显式设置 `"backendMode": "remote"`。厦大企业网页登录与短信验证码登录都无需客户端。
+
+</details>
+
+<details>
+<summary><strong>厦大企业登录提示「回调地址未在该租户登记」</strong></summary>
+
+企业认证回调地址必须使用 `127.0.0.1`，不能使用 `localhost` 或局域网 IP。插件会自动从 `18500`、`18510` … `18570` 中选择可用的已登记端口，生成 `http://127.0.0.1:<端口>/api/desktop/auth/enterprise/oauth/callback`；如果提示未找到可用端口，请关闭占用这些端口的程序后重试。请保持登录页所在浏览器与 Magpie 在同一台电脑上。
+
+</details>
+
+<details>
 <summary><strong>提示无法连接厦小智本地服务</strong></summary>
 
-确认厦小智已安装在默认路径，或配置 `desktopPath`（也可设置环境变量 `FXZ_DESKTOP_PATH` / `XIAXIAOZHI_HOME`）。如果自动启动失败，可先手动打开厦小智客户端，再重试请求。
+确认厦小智已安装在默认路径，或配置 `desktopPath`（也可设置环境变量 `FXZ_DESKTOP_PATH` / `XIAXIAOZHI_HOME`）。如果自动启动失败，可先手动打开厦小智客户端，再重试请求；也可以将 `backendMode` 设为 `remote` 直接使用云端服务。
 
 </details>
 
@@ -257,20 +285,21 @@ npm test
 | 路径 | 说明 |
 | --- | --- |
 | `index.mjs` | 插件入口：Provider、认证方法、usage / checkin / refresh 钩子 |
-| `src/backend.mjs` | 厦小智本地服务客户端、MAC 签名请求与进程启动 |
-| `src/login.mjs`、`src/login-page.mjs` | 本机登录态与短信登录流程 |
+| `src/backend.mjs` | 厦小智本地/云端服务客户端、桌面请求头、企业认证接口与进程启动 |
+| `src/enterprise.mjs` | 企业登录 PKCE、事务归一化与凭据提取 |
+| `src/login.mjs`、`src/login-page.mjs` | 本机登录态、厦大企业网页登录与短信登录流程 |
 | `src/chat.mjs`、`src/local-chat.mjs` | 模型路由、平台聊天适配与杭研请求转换 |
 | `src/checkin.mjs` | 每日福利判断、互斥、并发锁与领取 |
 | `src/usage.mjs` | 余额与用量汇总及单位换算 |
 | `src/models.mjs` | 动态模型目录与内置回退模型 |
-| `test/` | 85 项单元与集成测试 |
+| `test/` | 94 项单元与集成测试 |
 
 欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## ⚠️ 免责声明
 
-本项目是非官方社区插件，与厦小智 / 厦小智桌面客户端及 Magpie 官方均无隶属或背书关系。插件依赖厦小智客户端提供的本地接口，接口变更可能导致功能失效；使用本项目产生的一切后果由使用者自行承担。请遵守相关服务条款，合理使用账号与算力资源。
+本项目是非官方社区插件，与厦小智 / 厦小智桌面客户端及 Magpie 官方均无隶属或背书关系。插件依赖厦小智桌面客户端与云端提供的接口，接口变更可能导致功能失效；使用本项目产生的一切后果由使用者自行承担。请遵守相关服务条款，合理使用账号与算力资源。
 
 ## 📄 许可证
 
-[MIT](LICENSE) © 2026 RSen
+[MITNC-1.0](LICENSE) © 2026 RSen

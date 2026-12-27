@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { spawn as spawnChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,11 @@ import {
   UpstreamChatError,
   isAbortError,
 } from "./errors.mjs";
-import { DEFAULT_DESKTOP_PATH } from "./constants.mjs";
+import {
+  DEFAULT_DESKTOP_PATH,
+  DEFAULT_REMOTE_BACKEND_URL,
+  ENTERPRISE_API_PREFIX,
+} from "./constants.mjs";
 import {
   cancelBody,
   extractErrorMessage,
@@ -19,7 +24,7 @@ import {
   waitForPromise,
   withTimeout,
 } from "./http.mjs";
-import { macJson, macRequest } from "./mac.mjs";
+import { macJson as macJsonBase, macRequest as macRequestBase } from "./mac.mjs";
 import { encryptPhoneForCheck, encryptPhoneForSms, validatePhone } from "./rsa.mjs";
 
 const PATHS = {
@@ -74,7 +79,14 @@ export function createBackendClient({
   fsImpl = fs,
   log = () => {},
 }) {
-  const baseURL = options.backendURL;
+  const localBaseURL = options.backendURL;
+  const remoteBaseURL = options.remoteBackendURL || DEFAULT_REMOTE_BACKEND_URL;
+  const backendMode = ["auto", "local", "remote"].includes(options.backendMode)
+    ? options.backendMode
+    : "auto";
+  const installId = randomUUID();
+  let baseURL = backendMode === "remote" ? remoteBaseURL : localBaseURL;
+  let activeMode = backendMode === "remote" ? "remote" : "local";
   const requestTimeoutMs = options.requestTimeoutMs;
   let ready = false;
   let ensurePromise = null;
@@ -90,6 +102,20 @@ export function createBackendClient({
     log("debug", `${message}${Object.keys(safe).length ? ` ${JSON.stringify(safe)}` : ""}`);
   }
 
+  function withInstallHeaders(headers) {
+    const out = new Headers(headers ?? {});
+    out.set("x-install-id", installId);
+    return out;
+  }
+
+  function macJson(args) {
+    return macJsonBase({ ...args, headers: withInstallHeaders(args?.headers) });
+  }
+
+  function macRequest(args) {
+    return macRequestBase({ ...args, headers: withInstallHeaders(args?.headers) });
+  }
+
   function urlFor(apiPath) {
     try {
       return new URL(joinURL(baseURL, apiPath));
@@ -100,12 +126,37 @@ export function createBackendClient({
 
   async function plainRequest(
     apiPath,
-    { method = "GET", body, headers = {}, signal, timeoutMs = requestTimeoutMs, accept = "application/json" } = {},
+    {
+      method = "GET",
+      body,
+      headers = {},
+      signal,
+      timeoutMs = requestTimeoutMs,
+      accept = "application/json",
+      targetBaseURL = "",
+    } = {},
   ) {
-    const url = urlFor(apiPath);
+    let url;
+    try {
+      url = targetBaseURL
+        ? new URL(joinURL(targetBaseURL, apiPath))
+        : urlFor(apiPath);
+    } catch {
+      throw new BackendUnavailableError(
+        "厦小智服务地址无效，请检查插件选项 backendURL / remoteBackendURL。",
+      );
+    }
     let requestBody;
     const requestHeaders = new Headers(headers);
     requestHeaders.set("accept", accept);
+    requestHeaders.set("request-url", url.href);
+    requestHeaders.set("x-client-type", "DESKTOP");
+    requestHeaders.set("x-source-system", "FXZ-DESKTOP");
+    requestHeaders.set(
+      "x-fxz-network-profile",
+      options.networkProfile || "school",
+    );
+    requestHeaders.set("x-install-id", installId);
     if (body !== undefined && body !== null) {
       requestBody = typeof body === "string" ? body : JSON.stringify(body);
       if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
@@ -134,6 +185,7 @@ export function createBackendClient({
     signal,
     timeoutMs = requestTimeoutMs,
     allowMissingData = false,
+    targetBaseURL = "",
   } = {}) {
     const response = await plainRequest(apiPath, {
       method,
@@ -141,6 +193,7 @@ export function createBackendClient({
       headers,
       signal,
       timeoutMs,
+      targetBaseURL,
     });
     if (allowMissingData && response.ok) {
       const text = await response.text();
@@ -165,12 +218,13 @@ export function createBackendClient({
     return parseJsonResponse(response, { authMode: false });
   }
 
-  async function checkHealth(signal) {
+  async function checkHealthAt(targetBaseURL, signal, timeoutMs = 1500) {
     if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     try {
       const response = await plainRequest(PATHS.health, {
+        targetBaseURL,
         signal,
-        timeoutMs: 1500,
+        timeoutMs,
         accept: "application/json",
       });
       if (!response.ok) {
@@ -186,6 +240,20 @@ export function createBackendClient({
       if (signal?.aborted) throw error;
       return false;
     }
+  }
+
+  async function checkHealth(signal) {
+    return checkHealthAt(baseURL, signal);
+  }
+
+  async function useRemoteBackend(signal) {
+    if (await checkHealthAt(remoteBaseURL, signal, 3000)) {
+      baseURL = remoteBaseURL;
+      activeMode = "remote";
+      ready = true;
+      return true;
+    }
+    return false;
   }
 
   function candidateExecutables() {
@@ -305,12 +373,28 @@ export function createBackendClient({
         if (controller.signal.aborted) {
           throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
         }
-        if (await checkHealth(controller.signal)) {
+        if (backendMode === "remote") {
+          if (!(await useRemoteBackend(controller.signal))) {
+            throw new BackendUnavailableError(
+              "无法连接厦小智云端服务，请检查网络后重试。",
+            );
+          }
+          return true;
+        }
+        baseURL = localBaseURL;
+        activeMode = "local";
+        if (await checkHealthAt(localBaseURL, controller.signal)) {
           if (controller.signal.aborted) {
             throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
           }
           ready = true;
           return true;
+        }
+        if (backendMode === "auto") {
+          const executable = resolveExecutable();
+          if (!executable && (await useRemoteBackend(controller.signal))) {
+            return true;
+          }
         }
         if (!options.autoStartBackend) {
           throw new BackendUnavailableError(
@@ -318,7 +402,18 @@ export function createBackendClient({
           );
         }
         await startDesktop(controller.signal);
-        await waitForHealth(controller.signal, 25000);
+        try {
+          await waitForHealth(controller.signal, 25000);
+        } catch (error) {
+          if (
+            backendMode === "auto" &&
+            !controller.signal.aborted &&
+            (await useRemoteBackend(controller.signal))
+          ) {
+            return true;
+          }
+          throw error;
+        }
         if (controller.signal.aborted) {
           throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
         }
@@ -360,6 +455,7 @@ export function createBackendClient({
   }
 
   async function getLastLogin({ signal } = {}) {
+    if (activeMode === "remote") return null;
     try {
       const data = await plainJson(PATHS.lastLogin, { signal, timeoutMs: 10000 });
       return looksLikeLogin(data) ? data : null;
@@ -460,6 +556,175 @@ export function createBackendClient({
       });
     }
     return data;
+  }
+
+  function enterpriseBase() {
+    return options.enterpriseBaseURL || remoteBaseURL;
+  }
+
+  function enterpriseHeaders(attemptToken, extra = {}) {
+    const headers = new Headers(extra);
+    if (attemptToken) headers.set("x-fxz-enterprise-attempt", attemptToken);
+    return headers;
+  }
+
+  async function enterpriseJson(
+    suffix,
+    { method = "POST", body, headers, signal, timeoutMs = requestTimeoutMs } = {},
+  ) {
+    return plainJson(`${ENTERPRISE_API_PREFIX}${suffix}`, {
+      method,
+      body,
+      headers,
+      signal,
+      timeoutMs,
+      targetBaseURL: enterpriseBase(),
+    });
+  }
+
+  async function searchEnterpriseOrganizations({
+    keyword = options.enterpriseTenantKeyword,
+    profile = options.networkProfile,
+    page = 1,
+    signal,
+  } = {}) {
+    const query = new URLSearchParams();
+    if (keyword) query.set("keyword", String(keyword));
+    if (profile) query.set("profile", String(profile));
+    query.set("page", String(page));
+    const data = await enterpriseJson(`/organizations?${query.toString()}`, {
+      method: "GET",
+      signal,
+      timeoutMs: Math.min(requestTimeoutMs, 10000),
+    });
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.data)) return data.data;
+    return [];
+  }
+
+  async function createEnterpriseAttempt({
+    tenantId,
+    state,
+    challenge,
+    redirectUri,
+    signal,
+  }) {
+    const data = await enterpriseJson("/desktop/attempts", {
+      method: "POST",
+      body: { tenantId: String(tenantId), state, challenge, redirectUri },
+      signal,
+      timeoutMs: Math.min(requestTimeoutMs, 15000),
+    });
+    if (!isObject(data) || typeof data.attemptId !== "string") {
+      throw new ApiError({
+        status: 502,
+        code: "ENTERPRISE_ATTEMPT_INVALID",
+        message: "厦小智企业认证未返回有效的事务信息。",
+      });
+    }
+    return data;
+  }
+
+  async function claimEnterpriseAttempt({
+    attemptId,
+    attemptToken,
+    completion,
+    verifier,
+    signal,
+  }) {
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/claim`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: { completion, verifier },
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 20000),
+      },
+    );
+  }
+
+  async function sendEnterpriseSmsCode(
+    attemptId,
+    attemptToken,
+    phone,
+    { signal } = {},
+  ) {
+    const encrypted = encryptPhoneForSms(validatePhone(phone));
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/phone/sms`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: { phone: encrypted, clientType: "DESKTOP" },
+        signal,
+        allowMissingData: true,
+      },
+    );
+  }
+
+  async function bindEnterprisePhone(
+    attemptId,
+    attemptToken,
+    phone,
+    smsCode,
+    { signal } = {},
+  ) {
+    const encrypted = encryptPhoneForSms(validatePhone(phone));
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/phone/bind-sms`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: {
+          phone: encrypted,
+          smsCode: String(smsCode ?? "").trim(),
+          loginType: "SMS",
+          clientType: "DESKTOP",
+        },
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 20000),
+      },
+    );
+  }
+
+  async function getEnterpriseResult(attemptId, attemptToken, { signal } = {}) {
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/result`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: {},
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 15000),
+      },
+    );
+  }
+
+  async function resumeEnterpriseAttempt(attemptId, attemptToken, { signal } = {}) {
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/resume`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: {},
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 10000),
+      },
+    );
+  }
+
+  async function cancelEnterpriseAttempt(attemptId, attemptToken, { signal } = {}) {
+    return enterpriseJson(
+      `/desktop/attempts/${encodeURIComponent(attemptId)}/cancel`,
+      {
+        method: "POST",
+        headers: enterpriseHeaders(attemptToken),
+        body: {},
+        signal,
+        timeoutMs: Math.min(requestTimeoutMs, 10000),
+      },
+    );
   }
 
   async function getModelOptions(credentials, { signal } = {}) {
@@ -662,6 +927,10 @@ export function createBackendClient({
           accept,
           "content-type": "application/json",
           authorization: `Bearer ${localApiKey}`,
+          "x-client-type": "DESKTOP",
+          "x-source-system": "FXZ-DESKTOP",
+          "x-fxz-network-profile": options.networkProfile || "school",
+          "x-install-id": installId,
         },
         body: JSON.stringify(body),
         signal,
@@ -696,7 +965,17 @@ export function createBackendClient({
   }
 
   return {
-    baseURL,
+    get baseURL() {
+      return baseURL;
+    },
+    get publicBaseURL() {
+      if (backendMode === "remote" || activeMode === "remote") return remoteBaseURL;
+      if (backendMode === "auto" && !resolveExecutable()) return remoteBaseURL;
+      return baseURL;
+    },
+    get mode() {
+      return activeMode;
+    },
     ensureRunning,
     markDown,
     checkHealth: () => checkHealth(),
@@ -706,6 +985,14 @@ export function createBackendClient({
     sendSmsCode,
     checkSmsSession,
     loginBySms,
+    searchEnterpriseOrganizations,
+    createEnterpriseAttempt,
+    claimEnterpriseAttempt,
+    sendEnterpriseSmsCode,
+    bindEnterprisePhone,
+    getEnterpriseResult,
+    resumeEnterpriseAttempt,
+    cancelEnterpriseAttempt,
     getModelOptions,
     getHangyanToken,
     refreshHangyanToken,

@@ -555,7 +555,7 @@ export function createLoaderOptions({ backend, options, state, log, auth, getAut
     : { key: "", id: "", fingerprint: "" };
   const runtime = createChatRuntime({ backend, options, state, log });
   return {
-    baseURL: `${backend.baseURL}/v1`,
+    baseURL: `${backend.publicBaseURL || backend.baseURL}/v1`,
     apiKey: keyState.key || "xiaxiaozhi-local",
     headers: {},
     fetch: async (input, init) => {

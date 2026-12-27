@@ -3,9 +3,17 @@ export const PROVIDER_NAME = "厦小智";
 export const NPM = "@ai-sdk/openai-compatible";
 
 export const DEFAULT_BACKEND_URL = "http://127.0.0.1:18530";
+export const DEFAULT_REMOTE_BACKEND_URL = "https://fxz.cmfj-ai.com";
 export const DEFAULT_DESKTOP_PATH = "D:\\Program\\fxz-desktop-xiaxiaozhi";
 export const DEFAULT_NETWORK_PROFILE = "school";
 export const DEFAULT_LOCAL_KEY_NAME = "Magpie 插件";
+
+export const ENTERPRISE_API_PREFIX = "/uni-interface-service/assistant/auth/enterprise";
+export const DEFAULT_ENTERPRISE_TENANT_KEYWORD = "厦门大学";
+export const DEFAULT_ENTERPRISE_TENANT_ID = "10";
+export const ENTERPRISE_CALLBACK_PORTS = [
+  18570, 18560, 18550, 18540, 18530, 18520, 18510, 18500,
+];
 
 export const DEFAULT_HANGYAN_BASE_URL = "https://ai.soho.komect.com";
 export const DEFAULT_HANGYAN_CHAT_PATH = "/ai/llm/gw/v1/chat/completions";

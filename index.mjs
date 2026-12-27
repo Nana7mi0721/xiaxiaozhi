@@ -113,7 +113,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
 
   async function providerModels(_provider, context = {}) {
     const auth = context?.auth;
-    if (!auth) return buildProviderModels(fallbackCatalog(), backend.baseURL);
+    if (!auth) return buildProviderModels(fallbackCatalog(), backend.publicBaseURL);
     const credentials = credentialsFromAuth(auth);
     if (!credentials?.accessToken || !credentials?.macKey) {
       throw Object.assign(new Error("厦小智登录已失效，请重新登录。"), {
@@ -126,7 +126,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
       state.catalog?.key === key &&
       Date.now() - state.catalog.at < opts.catalogCacheMs
     ) {
-      return buildProviderModels(state.catalog.models, backend.baseURL);
+      return buildProviderModels(state.catalog.models, backend.publicBaseURL);
     }
     try {
       await backend.ensureRunning({ signal: context?.signal });
@@ -135,14 +135,14 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
       });
       const models = normalizeCatalog(raw);
       if (!models.length) {
-        const fallback = buildProviderModels(fallbackCatalog(), backend.baseURL);
+        const fallback = buildProviderModels(fallbackCatalog(), backend.publicBaseURL);
         fallback[Symbol.for("magpie.fellBack")] = true;
         fallback[Symbol.for("magpie.fellBackWhy")] =
           "厦小智返回的模型目录为空，已显示内置模型列表。";
         return fallback;
       }
       state.catalog = { key, at: Date.now(), models };
-      return buildProviderModels(models, backend.baseURL);
+      return buildProviderModels(models, backend.publicBaseURL);
     } catch (error) {
       if (error instanceof AuthExpiredError) {
         throw Object.assign(new Error("厦小智登录已失效，请重新登录。"), {
@@ -158,7 +158,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
           180,
         )}`,
       );
-      const fallback = buildProviderModels(fallbackCatalog(), backend.baseURL);
+      const fallback = buildProviderModels(fallbackCatalog(), backend.publicBaseURL);
       fallback[Symbol.for("magpie.fellBack")] = true;
       fallback[Symbol.for("magpie.fellBackWhy")] = sanitizeMessage(
         error?.userMessage ?? error?.message,
@@ -175,7 +175,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
       const entry = (cfg.provider[PROVIDER] ??= {});
       entry.name ??= PROVIDER_NAME;
       entry.npm ??= NPM;
-      entry.api ??= `${backend.baseURL}/v1`;
+      entry.api ??= `${backend.publicBaseURL}/v1`;
       entry.models ??= buildConfigModels(fallbackCatalog());
     },
 

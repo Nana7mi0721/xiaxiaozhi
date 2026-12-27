@@ -1,8 +1,11 @@
 import {
   DEFAULT_BACKEND_URL,
   DEFAULT_DESKTOP_PATH,
+  DEFAULT_ENTERPRISE_TENANT_ID,
+  DEFAULT_ENTERPRISE_TENANT_KEYWORD,
   DEFAULT_LOCAL_KEY_NAME,
   DEFAULT_NETWORK_PROFILE,
+  DEFAULT_REMOTE_BACKEND_URL,
   PROVIDER,
 } from "./constants.mjs";
 import { normalizeBackendURL } from "./http.mjs";
@@ -11,6 +14,11 @@ function positiveNumber(value, fallback, max = 24 * 60 * 60 * 1000) {
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) return fallback;
   return Math.min(Math.round(number), max);
+}
+
+function backendMode(value, fallback = "auto") {
+  const mode = String(value ?? "").trim().toLowerCase();
+  return ["auto", "local", "remote"].includes(mode) ? mode : fallback;
 }
 
 function dynamicOption(input, key) {
@@ -28,6 +36,11 @@ export function resolveOptions(input = {}, options = {}) {
     options && typeof options === "object" && !Array.isArray(options) ? { ...options } : {};
   const defaults = {
     backendURL: DEFAULT_BACKEND_URL,
+    backendMode: "auto",
+    remoteBackendURL: DEFAULT_REMOTE_BACKEND_URL,
+    enterpriseBaseURL: DEFAULT_REMOTE_BACKEND_URL,
+    enterpriseTenantKeyword: DEFAULT_ENTERPRISE_TENANT_KEYWORD,
+    enterpriseTenantId: DEFAULT_ENTERPRISE_TENANT_ID,
     desktopPath:
       process.env.FXZ_DESKTOP_PATH ||
       process.env.XIAXIAOZHI_HOME ||
@@ -59,10 +72,34 @@ export function resolveOptions(input = {}, options = {}) {
       ? merged.localApiKeyName.trim().slice(0, 64)
       : DEFAULT_LOCAL_KEY_NAME;
   const allowRemoteBackend = supplied.allowRemoteBackend === true;
+  const remoteBackendURL = normalizeBackendURL(
+    merged.remoteBackendURL,
+    DEFAULT_REMOTE_BACKEND_URL,
+    { allowRemote: true },
+  );
+  const enterpriseBaseURL = normalizeBackendURL(
+    merged.enterpriseBaseURL,
+    remoteBackendURL,
+    { allowRemote: true },
+  );
+  const enterpriseTenantKeyword =
+    typeof merged.enterpriseTenantKeyword === "string" &&
+    merged.enterpriseTenantKeyword.trim()
+      ? merged.enterpriseTenantKeyword.trim().slice(0, 64)
+      : DEFAULT_ENTERPRISE_TENANT_KEYWORD;
+  const enterpriseTenantId =
+    typeof merged.enterpriseTenantId === "string" && merged.enterpriseTenantId.trim()
+      ? merged.enterpriseTenantId.trim().slice(0, 32)
+      : DEFAULT_ENTERPRISE_TENANT_ID;
   const resolved = {
     backendURL: normalizeBackendURL(merged.backendURL, DEFAULT_BACKEND_URL, {
       allowRemote: allowRemoteBackend,
     }),
+    backendMode: backendMode(merged.backendMode, defaults.backendMode),
+    remoteBackendURL,
+    enterpriseBaseURL,
+    enterpriseTenantKeyword,
+    enterpriseTenantId,
     desktopPath,
     usageCacheMs: positiveNumber(merged.usageCacheMs, defaults.usageCacheMs, 10 * 60 * 1000),
     catalogCacheMs: positiveNumber(merged.catalogCacheMs, defaults.catalogCacheMs, 60 * 60 * 1000),
