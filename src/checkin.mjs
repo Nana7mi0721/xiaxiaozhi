@@ -283,20 +283,7 @@ export function createCheckinHook({ backend, state }) {
           };
         }
         if (eligibilityRes.status === "rejected") {
-          const error = eligibilityRes.reason;
-          if (error instanceof BackendUnavailableError) {
-            backend.markDown?.();
-            return {
-              outcome: "failed",
-              message: error.userMessage,
-              signIn: "kept",
-            };
-          }
-          return {
-            outcome: "failed",
-            message: claimErrorMessage(error),
-            signIn: "kept",
-          };
+          throw eligibilityRes.reason;
         }
         const config = configRes.status === "fulfilled" ? configRes.value : null;
         const eligibility = eligibilityRes.value;
@@ -327,14 +314,7 @@ export function createCheckinHook({ backend, state }) {
               signIn: "expired",
             };
           }
-          if (error instanceof BackendUnavailableError) {
-            backend.markDown?.();
-            return {
-              outcome: "failed",
-              message: error.userMessage,
-              signIn: "kept",
-            };
-          }
+          if (error instanceof BackendUnavailableError) throw error;
           const codeMapped = mapGrantReason(error?.code);
           if (codeMapped) {
             return {
@@ -366,11 +346,7 @@ export function createCheckinHook({ backend, state }) {
               signIn: "kept",
             };
           }
-          return {
-            outcome: "failed",
-            message,
-            signIn: "kept",
-          };
+          throw error;
         }
         const inspected = inspectClaimResult(result);
         if (!inspected.claimed) {
@@ -414,17 +390,9 @@ export function createCheckinHook({ backend, state }) {
         }
         if (error instanceof BackendUnavailableError) {
           backend.markDown?.();
-          return {
-            outcome: "failed",
-            message: error.userMessage,
-            signIn: "kept",
-          };
+          throw error;
         }
-        return {
-          outcome: "failed",
-          message: claimErrorMessage(error),
-          signIn: "kept",
-        };
+        throw error;
       }
     })();
     state.checkinLocks.set(lockKey, run);

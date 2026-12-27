@@ -25,7 +25,6 @@ import {
 import { resolveOptions } from "../src/options.mjs";
 import { AuthExpiredError, sanitizeMessage } from "../src/errors.mjs";
 import { normalizeBackendURL } from "../src/http.mjs";
-import { ensureLocalKey } from "../src/local-key.mjs";
 
 test("createNonce 生成时间戳和 8 位大写十六进制后缀", () => {
   assert.match(createNonce(1700000000123), /^1700000000123:[0-9A-F]{8}$/);
@@ -225,8 +224,6 @@ test("normalizeCredentials 归一化 camelCase 登录响应", () => {
     userId: 99002233,
     displayName: "测试用户",
     mobileMasked: "138****8000",
-    localApiKey: "local-key",
-    localApiKeyId: "local-id",
   });
   assert.equal(credentials.accessToken, "access-1");
   assert.equal(credentials.macKey, "mac-1");
@@ -240,8 +237,6 @@ test("normalizeCredentials 归一化 camelCase 登录响应", () => {
   assert.equal(credentials.uid, "99002233");
   assert.equal(credentials.accountId, "厦小智-99002233");
   assert.equal(credentials.displayName, "测试用户");
-  assert.equal(credentials.localApiKey, "local-key");
-  assert.equal(credentials.localApiKeyId, "local-id");
   assert.equal(isCompleteCredentials(credentials), true);
   assert.equal(isCredentialExpired(credentials, credentials.expires - 1), false);
   assert.equal(isCredentialExpired(credentials, credentials.expires + 1), true);
@@ -287,7 +282,6 @@ test("normalizeCredentials 从 tenantList 选择登录租户并合并回退值",
     expires: 1790000000000,
     tenantId: "10",
     userId: "100",
-    localApiKey: "base-local-key",
   });
   const merged = normalizeCredentials(
     { userId: "100", displayName: "刷新用户", expires: 1800000000 },
@@ -296,7 +290,6 @@ test("normalizeCredentials 从 tenantList 选择登录租户并合并回退值",
   assert.equal(merged.accessToken, "base-access");
   assert.equal(merged.macKey, "base-mac");
   assert.equal(merged.refreshToken, "base-refresh");
-  assert.equal(merged.localApiKey, "base-local-key");
   assert.equal(merged.tenantId, "10");
   assert.equal(merged.displayName, "刷新用户");
   assert.equal(merged.expires, 1800000000000);
@@ -311,8 +304,6 @@ test("toAuthSuccess 输出 Magpie OAuth 字段并保留 refresh 键", () => {
     tenantId: 10,
     userId: 99002233,
     displayName: "测试用户",
-    localApiKey: "local-key",
-    localApiKeyId: "local-id",
   });
   const auth = toAuthSuccess(credentials, { custom: "x" });
   assert.equal(auth.type, "success");
@@ -325,8 +316,6 @@ test("toAuthSuccess 输出 Magpie OAuth 字段并保留 refresh 键", () => {
   assert.equal(auth.uid, "99002233");
   assert.equal(auth.accountId, "厦小智-99002233");
   assert.equal(auth.tenantId, "10");
-  assert.equal(auth.localApiKey, "local-key");
-  assert.equal(auth.localApiKeyId, "local-id");
   assert.equal(auth.custom, "x");
 
   const publicOnly = toAuthSuccess(
@@ -385,39 +374,34 @@ test("sanitizeMessage 脱敏手机号与 Bearer 凭据", () => {
 test("resolveOptions 应用默认值、选项覆盖和 Magpie 动态开关", () => {
   const defaults = resolveOptions({}, {});
   assert.equal(defaults.backendURL, "http://127.0.0.1:18530");
-  assert.equal(defaults.autoStartBackend, true);
   assert.equal(defaults.debug, false);
   assert.equal(defaults.networkProfile, "school");
-  assert.equal(defaults.localApiKeyName, "Magpie 插件");
+  assert.equal("autoStartBackend" in defaults, false);
+  assert.equal("localApiKeyName" in defaults, false);
+  assert.equal("desktopPath" in defaults, false);
 
   const input = {
     magpie: {
       option(_provider, key) {
-        if (key === "auto_start") return false;
         if (key === "debug") return true;
         return undefined;
       },
     },
   };
   const dynamic = resolveOptions(input, {});
-  assert.equal(dynamic.autoStartBackend, false);
   assert.equal(dynamic.debug, true);
 
   const overridden = resolveOptions(input, {
     backendURL: "http://localhost:9999/",
-    autoStartBackend: true,
     debug: false,
     usageCacheMs: 5000,
     catalogCacheMs: 60000,
-    localApiKeyName: "  自定义令牌  ",
     requestTimeoutMs: 10000,
   });
   assert.equal(overridden.backendURL, "http://localhost:9999");
-  assert.equal(overridden.autoStartBackend, true);
   assert.equal(overridden.debug, false);
   assert.equal(overridden.usageCacheMs, 5000);
   assert.equal(overridden.catalogCacheMs, 60000);
-  assert.equal(overridden.localApiKeyName, "自定义令牌");
   assert.equal(overridden.requestTimeoutMs, 10000);
 
   const invalid = resolveOptions({}, {
@@ -481,174 +465,21 @@ test("normalizeBackendURL 远程地址可要求 HTTPS 且保留回环 HTTP", () 
 });
 
 test("resolveOptions 动态开关随 Magpie 选项实时变化", () => {
-  let autoStart = false;
   let debug = false;
   const input = {
     magpie: {
       option(_provider, key) {
-        if (key === "auto_start") return autoStart;
         if (key === "debug") return debug;
         return undefined;
       },
     },
   };
   const options = resolveOptions(input, {});
-  assert.equal(options.autoStartBackend, false);
   assert.equal(options.debug, false);
-  autoStart = true;
   debug = true;
-  assert.equal(options.autoStartBackend, true);
   assert.equal(options.debug, true);
 
-  const fixed = resolveOptions(input, {
-    autoStartBackend: false,
-    debug: false,
-  });
-  autoStart = true;
+  const fixed = resolveOptions(input, { debug: false });
   debug = true;
-  assert.equal(fixed.autoStartBackend, false);
   assert.equal(fixed.debug, false);
-});
-
-test("ensureLocalKey 首个调用方取消后仍保留单飞锁并让并发请求复用", async () => {
-  let releaseCreate;
-  const gate = new Promise((resolve) => {
-    releaseCreate = resolve;
-  });
-  let createCalls = 0;
-  const backend = {
-    baseURL: "http://127.0.0.1:18530",
-    createApiKey: async () => {
-      createCalls += 1;
-      await gate;
-      return { key: "key-1", id: "id-1" };
-    },
-    deleteApiKey: async () => true,
-  };
-  const credentials = normalizeCredentials({
-    accessToken: "access-1",
-    macKey: "mac-1",
-    expires: Date.now() + 3600000,
-    userId: "1001",
-    tenantId: "10",
-  });
-  const options = { localApiKeyName: "Magpie 插件" };
-  const state = { localKeys: new Map(), localKeyInFlight: new Map() };
-  const controller = new AbortController();
-  const first = ensureLocalKey(
-    backend,
-    credentials,
-    null,
-    null,
-    options,
-    state,
-    { signal: controller.signal },
-  );
-  const second = ensureLocalKey(
-    backend,
-    credentials,
-    null,
-    null,
-    options,
-    state,
-  );
-  controller.abort();
-  await assert.rejects(() => first, (error) => error?.name === "AbortError");
-  assert.equal(state.localKeyInFlight.size, 1);
-  assert.equal(createCalls, 1);
-  releaseCreate();
-  assert.equal(await second, "key-1");
-  assert.equal(createCalls, 1);
-  assert.equal(state.localKeyInFlight.size, 0);
-  assert.equal(
-    state.localKeys.get("1001|http://127.0.0.1:18530").key,
-    "key-1",
-  );
-});
-
-test("ensureLocalKey 调用方取消后后台创建失败不触发 unhandledRejection", async () => {
-  const unhandled = [];
-  const onUnhandled = (reason) => {
-    unhandled.push(reason);
-  };
-  process.on("unhandledRejection", onUnhandled);
-  try {
-    let rejectCreate;
-    const gate = new Promise((_resolve, reject) => {
-      rejectCreate = reject;
-    });
-    let createCalls = 0;
-    const backend = {
-      baseURL: "http://127.0.0.1:18530",
-      createApiKey: async () => {
-        createCalls += 1;
-        await gate;
-      },
-      deleteApiKey: async () => true,
-    };
-    const credentials = normalizeCredentials({
-      accessToken: "access-2",
-      macKey: "mac-2",
-      expires: Date.now() + 3600000,
-      userId: "1002",
-      tenantId: "10",
-    });
-    const state = { localKeys: new Map(), localKeyInFlight: new Map() };
-    const controller = new AbortController();
-    const pending = ensureLocalKey(
-      backend,
-      credentials,
-      null,
-      null,
-      { localApiKeyName: "Magpie 插件" },
-      state,
-      { signal: controller.signal },
-    );
-    controller.abort();
-    await assert.rejects(() => pending, (error) => error?.name === "AbortError");
-    rejectCreate(new Error("create failed"));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(createCalls, 1);
-    assert.equal(state.localKeyInFlight.size, 0);
-    assert.deepEqual(unhandled, []);
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-  }
-});
-
-test("ensureLocalKey 在 signal 已中止时不发起后台创建", async () => {
-  let createCalls = 0;
-  const backend = {
-    baseURL: "http://127.0.0.1:18530",
-    createApiKey: async () => {
-      createCalls += 1;
-      return { key: "should-not-be-created", id: "id-x" };
-    },
-    deleteApiKey: async () => true,
-  };
-  const credentials = normalizeCredentials({
-    accessToken: "access-3",
-    macKey: "mac-3",
-    expires: Date.now() + 3600000,
-    userId: "1003",
-    tenantId: "10",
-  });
-  const state = { localKeys: new Map(), localKeyInFlight: new Map() };
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(
-    () =>
-      ensureLocalKey(
-        backend,
-        credentials,
-        null,
-        null,
-        { localApiKeyName: "Magpie 插件" },
-        state,
-        { signal: controller.signal },
-      ),
-    (error) => error?.name === "AbortError",
-  );
-  assert.equal(createCalls, 0);
-  assert.equal(state.localKeyInFlight.size, 0);
 });

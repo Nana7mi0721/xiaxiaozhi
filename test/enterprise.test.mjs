@@ -131,35 +131,23 @@ test("extractEnterpriseCredentials 兼容嵌套凭据与手机号绑定状态", 
   assert.equal(enterpriseDisplayName({ displayName: "厦大老师" }), "厦大老师");
 });
 
-test("backend remote 模式直接使用云端且不启动客户端", async () => {
+test("backend remote 模式直接使用云端", async () => {
   const { fetchImpl, calls } = makeFetch({
     "GET /api/desktop/health": () => jsonResponse({ status: "ok" }),
   });
-  let spawns = 0;
   const backend = createBackendClient({
     options: resolveOptions(
       {},
       {
         backendMode: "remote",
         remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: true,
       },
     ),
     fetchImpl,
-    spawnImpl: () => {
-      spawns += 1;
-      return { on() {}, unref() {} };
-    },
-    fsImpl: {
-      existsSync: () => false,
-      statSync: () => ({ isFile: () => false }),
-      readdirSync: () => [],
-    },
   });
   assert.equal(backend.publicBaseURL, "https://fxz.example.com");
   assert.equal(await backend.ensureRunning(), true);
   assert.equal(backend.mode, "remote");
-  assert.equal(spawns, 0);
   const health = calls.find((call) => call.path === "/api/desktop/health");
   assert.equal(health.url.host, "fxz.example.com");
   assert.equal(health.headers.get("x-client-type"), "DESKTOP");
@@ -183,18 +171,10 @@ test("backend auto 模式无客户端时回退云端", async () => {
       {
         backendMode: "auto",
         remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: true,
-        desktopPath: "D:\\Missing\\fxz",
       },
     ),
     fetchImpl,
-    fsImpl: {
-      existsSync: () => false,
-      statSync: () => ({ isFile: () => false }),
-      readdirSync: () => [],
-    },
   });
-  assert.equal(backend.publicBaseURL, "https://fxz.example.com");
   assert.equal(await backend.ensureRunning(), true);
   assert.equal(backend.mode, "remote");
   assert.equal(backend.publicBaseURL, "https://fxz.example.com");
@@ -239,7 +219,6 @@ test("backend 企业接口使用云端地址、事务头与加密手机号", asy
       {
         backendMode: "remote",
         remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: false,
       },
     ),
     fetchImpl,
@@ -326,7 +305,6 @@ test("backend 云端平台模型网关使用 MAC 签名直连 /v1/fxz/completion
       {
         backendMode: "remote",
         remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: false,
       },
     ),
     fetchImpl,
@@ -403,7 +381,6 @@ test("企业短信接口映射业务错误码", async () => {
       {
         backendMode: "remote",
         remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: false,
       },
     ),
     fetchImpl,
@@ -417,69 +394,6 @@ test("企业短信接口映射业务错误码", async () => {
       ),
     (error) => error.status === 400 && /手机号格式错误/.test(error.message),
   );
-});
-
-test("backend auto 已安装客户端但关闭自动启动时回退云端", async () => {
-  const exe = "D:\\Fake\\fxz\\fxz-desktop-xiaxiaozhi.exe";
-  const { fetchImpl } = makeFetch({
-    "GET 127.0.0.1:18530/api/desktop/health": () => jsonResponse({ status: "down" }),
-    "GET fxz.example.com/api/desktop/health": () => jsonResponse({ status: "ok" }),
-  });
-  let spawns = 0;
-  const backend = createBackendClient({
-    options: resolveOptions(
-      {},
-      {
-        backendMode: "auto",
-        remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: false,
-        desktopPath: "D:\\Fake\\fxz",
-      },
-    ),
-    fetchImpl,
-    spawnImpl: () => {
-      spawns += 1;
-      return { on() {}, unref() {} };
-    },
-    fsImpl: {
-      existsSync: (candidate) => candidate === exe,
-      statSync: () => ({ isFile: () => true }),
-      readdirSync: () => [],
-    },
-  });
-  assert.equal(await backend.ensureRunning(), true);
-  assert.equal(backend.mode, "remote");
-  assert.equal(spawns, 0);
-});
-
-test("backend auto 启动客户端失败时回退云端", async () => {
-  const exe = "D:\\Fake\\fxz\\fxz-desktop-xiaxiaozhi.exe";
-  const { fetchImpl } = makeFetch({
-    "GET 127.0.0.1:18530/api/desktop/health": () => jsonResponse({ status: "down" }),
-    "GET fxz.example.com/api/desktop/health": () => jsonResponse({ status: "ok" }),
-  });
-  const backend = createBackendClient({
-    options: resolveOptions(
-      {},
-      {
-        backendMode: "auto",
-        remoteBackendURL: "https://fxz.example.com",
-        autoStartBackend: true,
-        desktopPath: "D:\\Fake\\fxz",
-      },
-    ),
-    fetchImpl,
-    spawnImpl: () => {
-      throw new Error("spawn failed");
-    },
-    fsImpl: {
-      existsSync: (candidate) => candidate === exe,
-      statSync: () => ({ isFile: () => true }),
-      readdirSync: () => [],
-    },
-  });
-  assert.equal(await backend.ensureRunning(), true);
-  assert.equal(backend.mode, "remote");
 });
 
 test("远程后端与企业基址拒绝明文 HTTP", () => {
@@ -512,7 +426,6 @@ function makeEnterpriseBackend(overrides = {}) {
     sms: [],
     binds: [],
     currentUser: 0,
-    createKey: [],
     cancelled: [],
   };
   const backend = {
@@ -581,10 +494,6 @@ function makeEnterpriseBackend(overrides = {}) {
       calls.currentUser += 1;
       return { userId: "2002", displayName: "厦大老师", tenantId: "10" };
     },
-    createApiKey: async (_credentials, name) => {
-      calls.createKey.push(name);
-      return { key: "enterprise-key", id: "11" };
-    },
     ...overrides,
   };
   return { backend, calls };
@@ -604,7 +513,7 @@ test("企业登录：跳转厦大认证、回调换票并创建本地令牌", as
   const { backend, calls } = makeEnterpriseBackend();
   const methods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件", enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
+    options: { enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
   });
   const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
   try {
@@ -638,13 +547,10 @@ test("企业登录：跳转厦大认证、回调换票并创建本地令牌", as
     assert.equal(result.macKey, "enterprise-mac");
     assert.equal(result.uid, "2002");
     assert.equal(result.displayName, "厦大老师");
-    assert.equal(result.localApiKey, "enterprise-key");
-    assert.equal(result.localApiKeyId, "11");
     assert.equal(calls.claims.length, 1);
     assert.equal(calls.claims[0].completion, completion);
     assert.equal(calls.claims[0].attemptToken, "attempt-token");
     assert.equal(calls.currentUser, 1);
-    assert.deepEqual(calls.createKey, ["Magpie 插件"]);
     assert.deepEqual(calls.acked, [
       { attemptId: "attempt-1", attemptToken: "attempt-token" },
     ]);
@@ -663,7 +569,6 @@ test("企业登录：ack 失败不影响登录成功", async () => {
   const methods = createLoginMethods({
     backend,
     options: {
-      localApiKeyName: "Magpie 插件",
       enterpriseTenantKeyword: "厦门大学",
       networkProfile: "school",
       enterpriseCallbackPorts: [0],
@@ -700,7 +605,6 @@ test("企业登录：云端 /relay 回调使用云端 state 也可完成换票",
   const methods = createLoginMethods({
     backend,
     options: {
-      localApiKeyName: "Magpie 插件",
       enterpriseTenantKeyword: "厦门大学",
       networkProfile: "school",
       enterpriseCallbackPorts: [0],
@@ -752,7 +656,7 @@ test("企业登录 NEED_PHONE 时通过短信绑定手机号完成登录", async
   });
   const methods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件", enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
+    options: { enterpriseTenantKeyword: "厦门大学", networkProfile: "school", enterpriseCallbackPorts: [0] },
   });
   const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
   try {
@@ -835,7 +739,6 @@ test("企业 OAuth 回调并发时只执行一次 claim", async () => {
   const methods = createLoginMethods({
     backend,
     options: {
-      localApiKeyName: "Magpie 插件",
       enterpriseTenantKeyword: "厦门大学",
       networkProfile: "school",
       enterpriseCallbackPorts: [0],
@@ -889,7 +792,6 @@ test("企业登录验证凭据返回 401 时不吞掉 AuthExpiredError", async (
   const methods = createLoginMethods({
     backend,
     options: {
-      localApiKeyName: "Magpie 插件",
       enterpriseTenantKeyword: "厦门大学",
       networkProfile: "school",
       enterpriseCallbackPorts: [0],

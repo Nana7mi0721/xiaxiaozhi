@@ -12,7 +12,7 @@ import {
   isAuthFailureCode,
 } from "./errors.mjs";
 
-export function isLoopbackHost(hostname) {
+function isLoopbackHost(hostname) {
   const host = String(hostname ?? "")
     .trim()
     .toLowerCase()
@@ -131,7 +131,7 @@ export function extractErrorMessage(payload, fallback = "请求失败，请稍�
   return fallback;
 }
 
-export function responseIsAuthFailure(response, payload) {
+function responseIsAuthFailure(response, payload) {
   if (response?.status === 401) return true;
   if (response?.headers?.get?.("x-fxz-auth-failure")) return true;
   if (isAuthFailureCode(payload?.code)) return true;
@@ -139,7 +139,7 @@ export function responseIsAuthFailure(response, payload) {
   return false;
 }
 
-export function unwrapEnvelope(payload) {
+function unwrapEnvelope(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
   if (!("code" in payload)) return payload;
   const code = String(payload.code ?? "").trim();

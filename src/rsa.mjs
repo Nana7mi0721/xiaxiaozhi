@@ -15,7 +15,7 @@ function keyObjectFor(publicKeyBase64) {
   return key;
 }
 
-export function encryptWithPublicKey(value, publicKeyBase64) {
+function encryptWithPublicKey(value, publicKeyBase64) {
   const input = Buffer.from(String(value ?? ""), "utf8");
   if (input.length === 0) throw new Error("待加密内容为空");
   return publicEncrypt(

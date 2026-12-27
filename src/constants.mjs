@@ -4,9 +4,7 @@ export const NPM = "@ai-sdk/openai-compatible";
 
 export const DEFAULT_BACKEND_URL = "http://127.0.0.1:18530";
 export const DEFAULT_REMOTE_BACKEND_URL = "https://fxz.cmfj-ai.com";
-export const DEFAULT_DESKTOP_PATH = "D:\\Program\\fxz-desktop-xiaxiaozhi";
 export const DEFAULT_NETWORK_PROFILE = "school";
-export const DEFAULT_LOCAL_KEY_NAME = "Magpie 插件";
 
 export const ENTERPRISE_API_PREFIX = "/uni-interface-service/assistant/auth/enterprise";
 export const DEFAULT_ENTERPRISE_TENANT_KEYWORD = "厦门大学";

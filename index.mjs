@@ -35,34 +35,18 @@ import {
 import { createNonce, signMacRequest } from "./src/mac.mjs";
 import { encryptPhoneForCheck, encryptPhoneForSms } from "./src/rsa.mjs";
 import {
-  aggregateLocalBlockPayload,
-  adaptLocalBlockResponse,
-  adaptLocalStreamResponse,
+  aggregatePlatformBlockPayload,
+  adaptPlatformBlockResponse,
+  adaptPlatformStreamResponse,
   buildHangyanPayload,
-  buildLocalChatPayload,
-  buildLocalMessages,
+  buildPlatformChatPayload,
+  buildPlatformMessages,
   deriveConversationId,
-  mapLocalChatError,
+  mapPlatformChatError,
   parseSseStream,
-} from "./src/local-chat.mjs";
+} from "./src/platform-chat.mjs";
 
 const AUTH_OPTIONS = [
-  {
-    key: "auto_start",
-    label: "自动启动厦小智",
-    labels: {
-      zh: "自动启动厦小智",
-      en: "Start XiaXiaoZhi automatically",
-    },
-    description:
-      "本地后端未运行时，自动启动已安装的厦小智客户端（--hidden）。",
-    descriptions: {
-      zh: "本地后端未运行时，自动启动已安装的厦小智客户端（--hidden）。",
-      en: "Start the installed XiaXiaoZhi desktop client (--hidden) when the local backend is not running.",
-    },
-    default: true,
-    placement: "top",
-  },
   {
     key: "debug",
     label: "调试日志",
@@ -186,10 +170,8 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
         const auth = await getAuth();
         return createLoaderOptions({
           backend,
-          options: opts,
           state,
           log,
-          auth,
           getAuth,
         });
       },
@@ -235,13 +217,13 @@ export const _internal = {
   signMacRequest,
   encryptPhoneForSms,
   encryptPhoneForCheck,
-  buildLocalMessages,
+  buildPlatformMessages,
   deriveConversationId,
-  buildLocalChatPayload,
+  buildPlatformChatPayload,
   buildHangyanPayload,
   parseSseStream,
-  aggregateLocalBlockPayload,
-  adaptLocalStreamResponse,
-  adaptLocalBlockResponse,
-  mapLocalChatError,
+  aggregatePlatformBlockPayload,
+  adaptPlatformStreamResponse,
+  adaptPlatformBlockResponse,
+  mapPlatformChatError,
 };

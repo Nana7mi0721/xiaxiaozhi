@@ -60,7 +60,7 @@ export function normalizeExpiryMs(value) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-export function normalizeExpiryString(value, expiresMs) {
+function normalizeExpiryString(value, expiresMs) {
   if (expiresMs && Number.isFinite(Number(expiresMs)) && Number(expiresMs) > 0) {
     return new Date(Number(expiresMs)).toISOString();
   }
@@ -188,8 +188,6 @@ export function normalizeCredentials(raw, fallback = {}) {
     loginType,
     accountId: buildAccountId(userId || ownerUserId || externalUserId, safeDisplay),
     uid: String(userId || ownerUserId || externalUserId || "").trim(),
-    localApiKey: pickString(raw, ["localApiKey", "local_api_key"], String(fallback.localApiKey ?? "").trim()),
-    localApiKeyId: pickString(raw, ["localApiKeyId", "local_api_key_id"], String(fallback.localApiKeyId ?? "").trim()),
   };
 }
 
@@ -259,8 +257,6 @@ export function toAuthSuccess(credentials, extra = {}) {
     loginType: credentials.loginType || "",
     accountId,
     uid,
-    localApiKey: credentials.localApiKey || "",
-    localApiKeyId: credentials.localApiKeyId || "",
     ...extra,
   };
 }

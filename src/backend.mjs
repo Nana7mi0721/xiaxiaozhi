@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { spawn as spawnChildProcess } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
 import {
   ApiError,
   AuthExpiredError,
@@ -10,7 +7,6 @@ import {
   isAbortError,
 } from "./errors.mjs";
 import {
-  DEFAULT_DESKTOP_PATH,
   DEFAULT_REMOTE_BACKEND_URL,
   ENTERPRISE_API_PREFIX,
 } from "./constants.mjs";
@@ -39,32 +35,15 @@ const PATHS = {
   hangyanToken: "/api/desktop/hangyan/token",
   hangyanRefresh: "/api/desktop/hangyan/token/refresh",
   hangyanBalance: "/api/desktop/hangyan/balance",
-  tokens: "/api/desktop/my-space/tokens",
   activityConfig: "/api/proxy/fee-meter/assistant/activity/power/config",
   activityEligibility: "/api/proxy/fee-meter/assistant/activity/power/eligibility",
   activitySummary: "/api/proxy/fee-meter/assistant/activity/power/account/summary",
   activityReceive: "/api/proxy/fee-meter/assistant/activity/power/gifts/receive",
   tokenAccount: "/api/proxy/fee-meter/api/token-accounts/getAccountInfo",
-  localStream: "/api/local/chat/stream",
-  localBlock: "/api/local/chat/block",
 };
-
-const WINDOWS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 
 function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function joinPath(base, ...parts) {
-  return WINDOWS_PATH_RE.test(String(base ?? ""))
-    ? path.win32.join(base, ...parts)
-    : path.join(base, ...parts);
-}
-
-function dirnamePath(target) {
-  return WINDOWS_PATH_RE.test(String(target ?? ""))
-    ? path.win32.dirname(target)
-    : path.dirname(target);
 }
 
 function looksLikeLogin(raw) {
@@ -75,8 +54,6 @@ function looksLikeLogin(raw) {
 export function createBackendClient({
   options,
   fetchImpl = (...args) => globalThis.fetch(...args),
-  spawnImpl = spawnChildProcess,
-  fsImpl = fs,
   log = () => {},
 }) {
   const localBaseURL = options.backendURL;
@@ -256,112 +233,6 @@ export function createBackendClient({
     return false;
   }
 
-  function candidateExecutables() {
-    const out = [];
-    const rawPath = String(options.desktopPath ?? "").trim();
-    if (!rawPath) return out;
-    if (/\.exe$/i.test(rawPath)) {
-      out.push(rawPath);
-      return out;
-    }
-    const installDirs = [rawPath];
-    if (rawPath === DEFAULT_DESKTOP_PATH) {
-      const localAppData = process.env.LOCALAPPDATA;
-      if (localAppData) {
-        installDirs.push(joinPath(localAppData, "Programs", "fxz-desktop-xiaxiaozhi"));
-      }
-      installDirs.push("C:\\Program Files\\fxz-desktop-xiaxiaozhi");
-    }
-    for (const dir of installDirs) {
-      out.push(joinPath(dir, "fxz-desktop-xiaxiaozhi.exe"));
-      try {
-        const versionsDir = joinPath(dir, "versions");
-        const dirs = fsImpl
-          .readdirSync(versionsDir, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => entry.name)
-          .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
-        for (const name of dirs) {
-          out.push(joinPath(versionsDir, name, "fxz-desktop-xiaxiaozhi.exe"));
-        }
-      } catch {}
-      out.push(joinPath(dir, "launcher", "fxz-desktop-xiaxiaozhi.exe"));
-      out.push(joinPath(dir, "launcher", "fxz-desktop-launcher.exe"));
-    }
-    return out;
-  }
-
-  function resolveExecutable() {
-    for (const candidate of candidateExecutables()) {
-      try {
-        if (fsImpl.existsSync(candidate) && fsImpl.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {}
-    }
-    return "";
-  }
-
-  async function startDesktop(signal) {
-    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-    if (typeof spawnImpl !== "function") {
-      throw new BackendUnavailableError("请先启动厦小智客户端。");
-    }
-    const executable = resolveExecutable();
-    if (!executable) {
-      throw new BackendUnavailableError(
-        `未找到厦小智客户端可执行文件（${options.desktopPath}）。请先启动厦小智客户端，或在插件选项中设置 desktopPath。`,
-      );
-    }
-    debugLog("starting desktop client", { path: executable });
-    try {
-      const child = spawnImpl(executable, ["--hidden"], {
-        cwd: dirnamePath(executable),
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child?.on?.("error", () => {});
-      child?.unref?.();
-    } catch (error) {
-      throw new BackendUnavailableError(
-        `自动启动厦小智客户端失败：${extractErrorMessage(error?.message ?? "", "请手动启动厦小智客户端。")}`,
-      );
-    }
-  }
-
-  async function waitForHealth(signal, timeoutMs = 25000) {
-    const deadline = Date.now() + timeoutMs;
-    let lastError = null;
-    while (Date.now() < deadline) {
-      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-      try {
-        if (await checkHealth(signal)) return;
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        lastError = error;
-      }
-      await new Promise((resolve, reject) => {
-        let timer = null;
-        const onAbort = () => {
-          if (timer) clearTimeout(timer);
-          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-        };
-        timer = setTimeout(() => {
-          signal?.removeEventListener?.("abort", onAbort);
-          resolve();
-        }, 400);
-        if (signal?.aborted) onAbort();
-        else signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    }
-    throw new BackendUnavailableError(
-      lastError
-        ? `厦小智本地服务启动超时：${extractErrorMessage(lastError.message, "请手动打开厦小智客户端后重试。")}`
-        : "厦小智本地服务启动超时，请手动打开厦小智客户端后重试。",
-    );
-  }
-
   async function ensureRunning({ signal } = {}) {
     if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     if (ready) return true;
@@ -390,49 +261,14 @@ export function createBackendClient({
           ready = true;
           return true;
         }
-        if (backendMode === "auto") {
-          const executable = resolveExecutable();
-          if (!executable && (await useRemoteBackend(controller.signal))) {
-            return true;
-          }
+        if (backendMode === "auto" && (await useRemoteBackend(controller.signal))) {
+          return true;
         }
-        if (!options.autoStartBackend) {
-          if (backendMode === "auto" && (await useRemoteBackend(controller.signal))) {
-            return true;
-          }
-          throw new BackendUnavailableError(
-            "无法连接厦小智本地服务。请先启动厦小智客户端，或在插件选项中开启自动启动。",
-          );
-        }
-        try {
-          await startDesktop(controller.signal);
-        } catch (error) {
-          if (
-            backendMode === "auto" &&
-            !controller.signal.aborted &&
-            (await useRemoteBackend(controller.signal))
-          ) {
-            return true;
-          }
-          throw error;
-        }
-        try {
-          await waitForHealth(controller.signal, 25000);
-        } catch (error) {
-          if (
-            backendMode === "auto" &&
-            !controller.signal.aborted &&
-            (await useRemoteBackend(controller.signal))
-          ) {
-            return true;
-          }
-          throw error;
-        }
-        if (controller.signal.aborted) {
-          throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
-        }
-        ready = true;
-        return true;
+        throw new BackendUnavailableError(
+          backendMode === "auto"
+            ? "无法连接厦小智服务，请检查网络后重试。"
+            : "无法连接厦小智本地服务。请先启动厦小智客户端，或改用云端模式。",
+        );
       })();
       const shared = operation.finally(() => {
         if (ensurePromise === shared) {
@@ -889,69 +725,6 @@ export function createBackendClient({
     return isObject(data) ? data : null;
   }
 
-  async function createApiKey(credentials, name, { signal } = {}) {
-    const data = await macJson({
-      fetchImpl,
-      baseURL,
-      auth: credentials,
-      path: PATHS.tokens,
-      method: "POST",
-      body: { name },
-      signal,
-      timeoutMs: requestTimeoutMs,
-      networkProfile: options.networkProfile,
-    });
-    if (!isObject(data) || typeof data.key !== "string" || !data.key) {
-      throw new ApiError({
-        status: 502,
-        code: "LOCAL_KEY_CREATE_FAILED",
-        message: "厦小智未返回可用的本地访问令牌。",
-      });
-    }
-    return data;
-  }
-
-  async function deleteApiKey(credentials, id, { signal } = {}) {
-    const keyId = String(id ?? "").trim();
-    if (!keyId) return false;
-    const response = await macRequest({
-      fetchImpl,
-      baseURL,
-      auth: credentials,
-      path: `${PATHS.tokens}/${encodeURIComponent(keyId)}`,
-      method: "DELETE",
-      signal,
-      timeoutMs: requestTimeoutMs,
-      networkProfile: options.networkProfile,
-    });
-    if (response.status === 401 || response.headers.get("x-fxz-auth-failure")) {
-      await cancelBody(response);
-      throw new AuthExpiredError();
-    }
-    if (response.status === 404) {
-      await cancelBody(response);
-      return false;
-    }
-    if (!response.ok && response.status !== 204) {
-      const text = await response.text();
-      throw new ApiError({
-        status: response.status,
-        code: `HTTP_${response.status}`,
-        message: extractErrorMessage(parseJsonSafe(text) ?? text, "删除本地访问令牌失败。"),
-      });
-    }
-    await cancelBody(response);
-    return true;
-  }
-
-  async function chatLocalStream(localApiKey, body, { signal } = {}) {
-    return localChatRequest(PATHS.localStream, localApiKey, body, "text/event-stream", signal);
-  }
-
-  async function chatLocalBlock(localApiKey, body, { signal } = {}) {
-    return localChatRequest(PATHS.localBlock, localApiKey, body, "application/json", signal);
-  }
-
   function chatPlatformCloud(credentials, body, { stream = false, signal } = {}) {
     return macRequestBase({
       fetchImpl,
@@ -972,31 +745,6 @@ export function createBackendClient({
 
   function chatPlatformCloudBlock(credentials, body, { signal } = {}) {
     return chatPlatformCloud(credentials, body, { stream: false, signal });
-  }
-
-  async function localChatRequest(apiPath, localApiKey, body, accept, signal) {
-    const url = urlFor(apiPath);
-    debugLog("local chat request", { path: apiPath });
-    try {
-      return await fetchImpl(url.href, {
-        method: "POST",
-        headers: {
-          accept,
-          "content-type": "application/json",
-          authorization: `Bearer ${localApiKey}`,
-          "x-client-type": "DESKTOP",
-          "x-source-system": "FXZ-DESKTOP",
-          "x-fxz-network-profile": options.networkProfile || "school",
-          "x-install-id": installId,
-        },
-        body: JSON.stringify(body),
-        signal,
-      });
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      markDown();
-      throw normalizeFetchError(error);
-    }
   }
 
   async function chatHangyan({ url, token, body, stream, signal }) {
@@ -1026,8 +774,6 @@ export function createBackendClient({
       return baseURL;
     },
     get publicBaseURL() {
-      if (backendMode === "remote" || activeMode === "remote") return remoteBaseURL;
-      if (backendMode === "auto" && !resolveExecutable()) return remoteBaseURL;
       return baseURL;
     },
     get mode() {
@@ -1060,10 +806,6 @@ export function createBackendClient({
     getActivitySummary,
     receiveActivityGift,
     getTokenAccount,
-    createApiKey,
-    deleteApiKey,
-    chatLocalStream,
-    chatLocalBlock,
     chatPlatformCloudStream,
     chatPlatformCloudBlock,
     chatHangyan,

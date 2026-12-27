@@ -620,10 +620,12 @@ test("checkin hook 在不可领取、登录失效、服务不可用和未登录�
     backend: downBackend,
     state: { checkinLocks: new Map(), usageCache: new Map() },
   });
-  const down = await downHook(async () => auth);
-  assert.equal(down.outcome, "failed");
-  assert.equal(down.signIn, "kept");
-  assert.match(down.message, /无法连接厦小智本地服务/);
+  await assert.rejects(
+    () => downHook(async () => auth),
+    (error) =>
+      error instanceof BackendUnavailableError &&
+      /无法连接厦小智本地服务/.test(error.userMessage),
+  );
   assert.equal(downBackend.calls.markDown, 1);
 
   const noAuthHook = createCheckinHook({

@@ -69,7 +69,7 @@ function imageUrlPart(value) {
   return part;
 }
 
-export function normalizeContentForLocal(content) {
+export function normalizeContentForPlatform(content) {
   if (typeof content === "string") return content;
   if (content === null || content === undefined) return "";
   if (isObject(content)) return contentToText(content);
@@ -118,7 +118,7 @@ function normalizeRole(role) {
   return "user";
 }
 
-export function normalizeHistory(messages) {
+function normalizeHistory(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
     .filter((message) => isObject(message))
@@ -131,7 +131,7 @@ export function normalizeHistory(messages) {
     }));
 }
 
-export function extractConversationSeed(messages) {
+function extractConversationSeed(messages) {
   const list = normalizeHistory(messages);
   let firstUserText = "";
   let firstSystemText = "";
@@ -147,7 +147,7 @@ export function extractConversationSeed(messages) {
   return { firstUserText, firstSystemText };
 }
 
-export function buildLocalMessages(messages) {
+export function buildPlatformMessages(messages) {
   const list = normalizeHistory(messages);
   if (!list.length) throw new InputError("messages 不能为空。");
   let lastUserIndex = -1;
@@ -178,7 +178,7 @@ export function buildLocalMessages(messages) {
       .filter(Boolean)
       .join("\n\n");
   } else {
-    userContent = normalizeContentForLocal(lastUser.content);
+    userContent = normalizeContentForPlatform(lastUser.content);
   }
   const emptyUser =
     typeof userContent === "string"
@@ -218,8 +218,8 @@ export function deriveConversationId({
   return hashId("c", `${accountId}\0${seed}`);
 }
 
-export function buildLocalChatPayload({ model, messages, conversationId, stream }) {
-  const localMessages = buildLocalMessages(messages);
+export function buildPlatformChatPayload({ model, messages, conversationId, stream }) {
+  const localMessages = buildPlatformMessages(messages);
   return {
     model,
     conversationId,
@@ -257,7 +257,7 @@ function looksLikeInvalidKey(text) {
   return /api\s*密钥无效|invalid[_\s-]?api[_\s-]?key/i.test(String(text ?? ""));
 }
 
-export function mapLocalChatError(rawMessage, { status = 502 } = {}) {
+export function mapPlatformChatError(rawMessage, { status = 502 } = {}) {
   const raw = String(rawMessage ?? "").trim();
   const friendly = sanitizeMessage(raw, "厦小智平台模型请求失败，请稍后重试。", 300);
   if (looksLikeInvalidKey(raw) || status === 401) {
@@ -332,7 +332,7 @@ function extractTextFromValue(value) {
   return "";
 }
 
-export function extractLocalChunk(payload) {
+function extractPlatformChunk(payload) {
   if (!isObject(payload)) return { content: "", reasoning: "", finishReason: null, error: "" };
   const errorMessage =
     payload.error !== undefined
@@ -480,13 +480,13 @@ function consumePayloadValue(value, output) {
     return;
   }
   if (!isObject(value)) return;
-  const chunk = extractLocalChunk(value);
-  if (chunk.error) throw mapLocalChatError(chunk.error);
+  const chunk = extractPlatformChunk(value);
+  if (chunk.error) throw mapPlatformChatError(chunk.error);
   if (chunk.content) output.content.push(chunk.content);
   if (chunk.reasoning) output.reasoning.push(chunk.reasoning);
 }
 
-export function aggregateLocalBlockParts(payload) {
+function aggregatePlatformBlockParts(payload) {
   const output = { content: [], reasoning: [] };
   consumePayloadValue(payload, output);
   const content = output.content.join("");
@@ -500,8 +500,8 @@ export function aggregateLocalBlockParts(payload) {
   return { content, reasoning };
 }
 
-export function aggregateLocalBlockPayload(payload) {
-  const { content, reasoning } = aggregateLocalBlockParts(payload);
+export function aggregatePlatformBlockPayload(payload) {
+  const { content, reasoning } = aggregatePlatformBlockParts(payload);
   return content.trim() ? content : reasoning;
 }
 
@@ -546,15 +546,15 @@ function responseFromParts(content, reasoning, requestedModel) {
   return new Response(stream, { status: 200, headers: sseHeaders() });
 }
 
-export async function adaptLocalStreamResponse(upstreamResponse, { requestedModel, signal } = {}) {
+export async function adaptPlatformStreamResponse(upstreamResponse, { requestedModel, signal } = {}) {
   const contentType = String(upstreamResponse.headers.get("content-type") ?? "").toLowerCase();
   if (!contentType.includes("text/event-stream")) {
     const text = await upstreamResponse.text();
     const payload = parseJsonSafe(text);
     if (payload === null) {
-      throw mapLocalChatError(text, { status: upstreamResponse.status });
+      throw mapPlatformChatError(text, { status: upstreamResponse.status });
     }
-    const { content, reasoning } = aggregateLocalBlockParts(payload);
+    const { content, reasoning } = aggregatePlatformBlockParts(payload);
     return responseFromParts(content, reasoning, requestedModel);
   }
   let closed = false;
@@ -613,8 +613,8 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
       if (raw === "[DONE]") break;
       const parsed = parseJsonSafe(raw);
       if (parsed === null) continue;
-      const chunk = extractLocalChunk(parsed);
-      if (chunk.error) throw mapLocalChatError(chunk.error);
+      const chunk = extractPlatformChunk(parsed);
+      if (chunk.error) throw mapPlatformChatError(chunk.error);
       if (chunk.finishReason) finishReason = chunk.finishReason;
       if (chunk.content || chunk.reasoning) {
         first = chunk;
@@ -685,7 +685,7 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
             if (raw === "[DONE]") break;
             const parsed = parseJsonSafe(raw);
             if (parsed === null) continue;
-            const chunk = extractLocalChunk(parsed);
+            const chunk = extractPlatformChunk(parsed);
             if (chunk.finishReason) finishReason = chunk.finishReason;
             if (chunk.error) {
               sendChunk({ content: `\n\n[流式输出中断：${sanitizeMessage(chunk.error, "上游返回错误", 200)}]` });
@@ -728,7 +728,7 @@ export async function adaptLocalStreamResponse(upstreamResponse, { requestedMode
   return new Response(stream, { status: 200, headers: sseHeaders() });
 }
 
-export async function adaptLocalBlockResponse(upstreamResponse, { requestedModel } = {}) {
+export async function adaptPlatformBlockResponse(upstreamResponse, { requestedModel } = {}) {
   const text = await upstreamResponse.text();
   const payload = parseJsonSafe(text);
   if (payload === null) {
@@ -737,7 +737,7 @@ export async function adaptLocalBlockResponse(upstreamResponse, { requestedModel
       code: "INVALID_RESPONSE",
     });
   }
-  const { content, reasoning } = aggregateLocalBlockParts(payload);
+  const { content, reasoning } = aggregatePlatformBlockParts(payload);
   const messageContent = content.trim() ? content : reasoning;
   return jsonResponse(
     200,
@@ -762,7 +762,7 @@ export async function adaptLocalBlockResponse(upstreamResponse, { requestedModel
   );
 }
 
-export async function readLocalErrorResponse(response) {
+export async function readPlatformErrorResponse(response) {
   let text = "";
   try {
     text = await response.text();
@@ -772,5 +772,5 @@ export async function readLocalErrorResponse(response) {
     payload !== null
       ? extractErrorMessage(payload, text || `HTTP ${response.status}`)
       : text || `HTTP ${response.status}`;
-  return mapLocalChatError(message, { status: response.status });
+  return mapPlatformChatError(message, { status: response.status });
 }

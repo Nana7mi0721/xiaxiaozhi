@@ -4,14 +4,29 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 平台模型改为由插件使用 MAC 签名直连厦小智云端模型网关 `/v1/fxz/completions`，不再需要创建或维护本地 API 令牌，纯云端与本地客户端场景行为一致
+- 企业网页登录兼容云端 `/relay` 回调，并在换票后调用企业认证事务 `ack` 确认，避免会话约 60 秒后被云端回收
+- 签到钩子参考 WorkBuddy 插件实践：返回 `claimed`（含 `credit`）、`done`（含 `until`）、`ineligible`、`inactive` 等结果，网络/上游暂时异常改为抛出以触发 Magpie 的短退避重试；支持 Magpie 设置中的每日自动签到、签到时间与立即签到
+
+### 移除
+
+- 移除「自动启动厦小智」插件开关（`auto_start`）及 `autoStartBackend`、`desktopPath` 配置与客户端自动启动/探测启动代码
+- 移除本地 API Key 创建与 `/api/local/chat/*` 请求链路（`src/local-key.mjs`、`createApiKey`、`deleteApiKey`、`chatLocalStream`、`chatLocalBlock`、`localApiKeyName` 等）
+- 将 `src/local-chat.mjs` 重命名为 `src/platform-chat.mjs` 并统一 `platform` 命名，移除仅内部使用的导出
+
+### 变更
+
+- `backendMode: auto` 仅探测本机已运行的客户端服务，未运行时回退云端；`local` 模式需用户手动启动客户端
+- 测试总数调整为 98 项
+
 ### 修复
 
 - 登录服务响应统一使用 `Connection: close`，关闭时立即清理空闲连接，修复固定回调端口复用下的 Keep-Alive 跨会话串台与测试死锁
 - 企业 OAuth 回调增加并发互斥、事务快照与取消信号透传
-- `backendMode: auto` 在已安装客户端但关闭自动启动或启动失败时回退云端
 - 远程后端与企业基址强制非回环地址使用 HTTPS，并修复企业短信 `allowMissingData` 透传
 - 企业登录不再吞掉凭据验证 401，补充短信发送冷却表容量清理与登录页占位符安全替换
-- 新增 8 项回归测试，测试总数达到 102 项
 
 ## [0.2.0] - 2026-12-27
 

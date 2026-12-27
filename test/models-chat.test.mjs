@@ -15,18 +15,18 @@ import {
   toProviderModel,
 } from "../src/models.mjs";
 import {
-  adaptLocalBlockResponse,
-  adaptLocalStreamResponse,
-  aggregateLocalBlockPayload,
+  adaptPlatformBlockResponse,
+  adaptPlatformStreamResponse,
+  aggregatePlatformBlockPayload,
   buildHangyanPayload,
-  buildLocalChatPayload,
-  buildLocalMessages,
+  buildPlatformChatPayload,
+  buildPlatformMessages,
   deriveConversationId,
-  mapLocalChatError,
-  normalizeContentForLocal,
+  mapPlatformChatError,
+  normalizeContentForPlatform,
   parseSseStream,
-  readLocalErrorResponse,
-} from "../src/local-chat.mjs";
+  readPlatformErrorResponse,
+} from "../src/platform-chat.mjs";
 import { createChatRuntime, createLoaderOptions } from "../src/chat.mjs";
 import { normalizeCredentials, toAuthSuccess } from "../src/credentials.mjs";
 import {
@@ -188,8 +188,8 @@ test("normalizeRequestedModelId、hangyanUpstreamModel 与 resolveModelRoute 路
   assert.equal(unknownPlatform.kind, "platform");
 });
 
-test("buildLocalMessages 只保留系统提示与当前轮用户消息", () => {
-  const out = buildLocalMessages([
+test("buildPlatformMessages 只保留系统提示与当前轮用户消息", () => {
+  const out = buildPlatformMessages([
     { role: "system", content: "S1" },
     { role: "developer", content: "S2" },
     { role: "user", content: "old" },
@@ -211,35 +211,35 @@ test("buildLocalMessages 只保留系统提示与当前轮用户消息", () => {
   });
   assert.equal(JSON.stringify(out[1]).includes("latest"), false);
   assert.deepEqual(
-    buildLocalMessages([
+    buildPlatformMessages([
       { role: "user", content: "old" },
       { role: "assistant", content: "answer" },
       { role: "user", content: "new" },
     ]),
     [{ role: "user", content: "new" }],
   );
-  assert.throws(() => buildLocalMessages([]), /messages 不能为空/);
+  assert.throws(() => buildPlatformMessages([]), /messages 不能为空/);
   assert.throws(
-    () => buildLocalMessages([{ role: "assistant", content: "only" }]),
+    () => buildPlatformMessages([{ role: "assistant", content: "only" }]),
     /缺少 user 消息/,
   );
   assert.throws(
-    () => buildLocalMessages([{ role: "user", content: "   " }]),
+    () => buildPlatformMessages([{ role: "user", content: "   " }]),
     /最后一条 user 消息内容为空/,
   );
 });
 
-test("normalizeContentForLocal 保留图片并兼容常见多模态格式", () => {
-  assert.equal(normalizeContentForLocal("hello"), "hello");
+test("normalizeContentForPlatform 保留图片并兼容常见多模态格式", () => {
+  assert.equal(normalizeContentForPlatform("hello"), "hello");
   assert.equal(
-    normalizeContentForLocal([
+    normalizeContentForPlatform([
       { type: "text", text: "a" },
       { type: "input_text", text: "b" },
     ]),
     "a\nb",
   );
   assert.deepEqual(
-    normalizeContentForLocal([
+    normalizeContentForPlatform([
       {
         type: "image",
         source: { type: "base64", media_type: "image/png", data: "AAA" },
@@ -252,7 +252,7 @@ test("normalizeContentForLocal 保留图片并兼容常见多模态格式", () =
     ],
   );
   assert.deepEqual(
-    normalizeContentForLocal([
+    normalizeContentForPlatform([
       { type: "input_image", image_url: "https://img.example/x.jpg", detail: "high" },
     ]),
     [
@@ -295,8 +295,8 @@ test("deriveConversationId 对同一会话与首条消息保持稳定", () => {
   assert.match(random, /^magpie-r-[a-f0-9]{24}$/);
 });
 
-test("buildLocalChatPayload 与 buildHangyanPayload 构造上游请求", () => {
-  const payload = buildLocalChatPayload({
+test("buildPlatformChatPayload 与 buildHangyanPayload 构造上游请求", () => {
+  const payload = buildPlatformChatPayload({
     model: "m",
     messages: [{ role: "user", content: "hi" }],
     conversationId: "magpie-s-1",
@@ -308,7 +308,7 @@ test("buildLocalChatPayload 与 buildHangyanPayload 构造上游请求", () => {
     messages: [{ role: "user", content: "hi" }],
     stream: true,
   });
-  const nonStream = buildLocalChatPayload({
+  const nonStream = buildPlatformChatPayload({
     model: "m",
     messages: [{ role: "user", content: "hi" }],
     conversationId: "magpie-s-1",
@@ -358,19 +358,19 @@ test("parseSseStream 处理分块、CRLF、注释和多行 data", async () => {
   ]);
 });
 
-test("aggregateLocalBlockPayload 聚合数据并拒绝空响应", () => {
-  assert.equal(aggregateLocalBlockPayload(["你", "好"]), "你好");
+test("aggregatePlatformBlockPayload 聚合数据并拒绝空响应", () => {
+  assert.equal(aggregatePlatformBlockPayload(["你", "好"]), "你好");
   assert.equal(
-    aggregateLocalBlockPayload({ choices: [{ message: { content: "来自 choices" } }] }),
+    aggregatePlatformBlockPayload({ choices: [{ message: { content: "来自 choices" } }] }),
     "来自 choices",
   );
-  assert.equal(aggregateLocalBlockPayload({ content: "直接内容" }), "直接内容");
+  assert.equal(aggregatePlatformBlockPayload({ content: "直接内容" }), "直接内容");
   assert.throws(
-    () => aggregateLocalBlockPayload([]),
+    () => aggregatePlatformBlockPayload([]),
     (error) => error.code === "EMPTY_RESPONSE" && error.status === 502,
   );
   assert.throws(
-    () => aggregateLocalBlockPayload({ code: "QUOTA_EXCEEDED", message: "活动算力余额不足" }),
+    () => aggregatePlatformBlockPayload({ code: "QUOTA_EXCEEDED", message: "活动算力余额不足" }),
     (error) =>
       error.code === "quota_exceeded" &&
       error.status === 403 &&
@@ -378,8 +378,8 @@ test("aggregateLocalBlockPayload 聚合数据并拒绝空响应", () => {
   );
 });
 
-test("adaptLocalBlockResponse 转换为标准 chat.completion", async () => {
-  const response = await adaptLocalBlockResponse(
+test("adaptPlatformBlockResponse 转换为标准 chat.completion", async () => {
+  const response = await adaptPlatformBlockResponse(
     jsonResponse({ choices: [{ message: { content: "你好" } }] }),
     { requestedModel: "aq-gateway-test" },
   );
@@ -393,24 +393,24 @@ test("adaptLocalBlockResponse 转换为标准 chat.completion", async () => {
   assert.equal(payload.choices[0].finish_reason, "stop");
   await assert.rejects(
     () =>
-      adaptLocalBlockResponse(new Response("{bad json", { status: 200 }), {
+      adaptPlatformBlockResponse(new Response("{bad json", { status: 200 }), {
         requestedModel: "m",
       }),
     (error) => error.code === "INVALID_RESPONSE",
   );
   await assert.rejects(
-    () => adaptLocalBlockResponse(jsonResponse({ content: "" }), { requestedModel: "m" }),
+    () => adaptPlatformBlockResponse(jsonResponse({ content: "" }), { requestedModel: "m" }),
     (error) => error.code === "EMPTY_RESPONSE",
   );
 });
 
-test("adaptLocalStreamResponse 转换平台 SSE 为 OpenAI 流式响应", async () => {
+test("adaptPlatformStreamResponse 转换平台 SSE 为 OpenAI 流式响应", async () => {
   const upstream = sseResponse(
     'data: {"choices":[{"delta":{"content":"你"}}]}\n\n' +
       'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n' +
       "data: [DONE]\n\n",
   );
-  const response = await adaptLocalStreamResponse(upstream, {
+  const response = await adaptPlatformStreamResponse(upstream, {
     requestedModel: "aq-gateway-test",
   });
   assert.equal(response.status, 200);
@@ -432,8 +432,8 @@ test("adaptLocalStreamResponse 转换平台 SSE 为 OpenAI 流式响应", async 
   );
 });
 
-test("adaptLocalStreamResponse 将 JSON 上游响应包装为 SSE", async () => {
-  const response = await adaptLocalStreamResponse(
+test("adaptPlatformStreamResponse 将 JSON 上游响应包装为 SSE", async () => {
+  const response = await adaptPlatformStreamResponse(
     jsonResponse({ content: "快速响应" }),
     { requestedModel: "m" },
   );
@@ -444,14 +444,14 @@ test("adaptLocalStreamResponse 将 JSON 上游响应包装为 SSE", async () => 
   assert.match(text, /data: \[DONE\]/);
 });
 
-test("adaptLocalStreamResponse 对空流和上游错误返回可读错误", async () => {
+test("adaptPlatformStreamResponse 对空流和上游错误返回可读错误", async () => {
   await assert.rejects(
-    () => adaptLocalStreamResponse(sseResponse("data: [DONE]\n\n"), { requestedModel: "m" }),
+    () => adaptPlatformStreamResponse(sseResponse("data: [DONE]\n\n"), { requestedModel: "m" }),
     (error) => error.code === "EMPTY_RESPONSE" && error.status === 502,
   );
   await assert.rejects(
     () =>
-      adaptLocalStreamResponse(
+      adaptPlatformStreamResponse(
         sseResponse(
           'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: [DONE]\n\n',
         ),
@@ -461,7 +461,7 @@ test("adaptLocalStreamResponse 对空流和上游错误返回可读错误", asyn
   );
   await assert.rejects(
     () =>
-      adaptLocalStreamResponse(
+      adaptPlatformStreamResponse(
         sseResponse(
           'data: {"code":"QUOTA_EXCEEDED","message":"活动算力余额不足"}\n\n',
         ),
@@ -474,19 +474,19 @@ test("adaptLocalStreamResponse 对空流和上游错误返回可读错误", asyn
   );
 });
 
-test("mapLocalChatError 与 readLocalErrorResponse 映射本地聊天错误", async () => {
-  assert.equal(mapLocalChatError("invalid api key", { status: 401 }).code, "LOCAL_KEY_INVALID");
-  const quota = mapLocalChatError("活动算力余额不足", { status: 400 });
+test("mapPlatformChatError 与 readPlatformErrorResponse 映射本地聊天错误", async () => {
+  assert.equal(mapPlatformChatError("invalid api key", { status: 401 }).code, "LOCAL_KEY_INVALID");
+  const quota = mapPlatformChatError("活动算力余额不足", { status: 400 });
   assert.equal(quota.code, "quota_exceeded");
   assert.equal(quota.status, 403);
   assert.equal(quota.signIn, "kept");
-  assert.equal(mapLocalChatError("rate limit", { status: 429 }).code, "rate_limit_exceeded");
-  assert.equal(mapLocalChatError("bad request", { status: 400 }).code, "invalid_request");
-  assert.equal(mapLocalChatError("forbidden", { status: 403 }).code, "permission_error");
-  const upstream = mapLocalChatError("boom", { status: 500 });
+  assert.equal(mapPlatformChatError("rate limit", { status: 429 }).code, "rate_limit_exceeded");
+  assert.equal(mapPlatformChatError("bad request", { status: 400 }).code, "invalid_request");
+  assert.equal(mapPlatformChatError("forbidden", { status: 403 }).code, "permission_error");
+  const upstream = mapPlatformChatError("boom", { status: 500 });
   assert.equal(upstream.code, "PLATFORM_UPSTREAM_ERROR");
   assert.equal(upstream.status, 502);
-  const fromResponse = await readLocalErrorResponse(
+  const fromResponse = await readPlatformErrorResponse(
     jsonResponse({ message: "invalid api key" }, 401),
   );
   assert.equal(fromResponse.code, "LOCAL_KEY_INVALID");
@@ -495,7 +495,7 @@ test("mapLocalChatError 与 readLocalErrorResponse 映射本地聊天错误", as
 });
 
 test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", async () => {
-  const plugin = await XiaXiaozhiPlugin({}, { autoStartBackend: false, backendMode: "local" });
+  const plugin = await XiaXiaozhiPlugin({}, { backendMode: "local" });
   const cfg = {};
   await plugin.config(cfg);
   assert.equal(cfg.provider.xiaxiaozhi.name, "厦小智");
@@ -543,7 +543,7 @@ test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", as
   assert.deepEqual(other.headers, {});
   assert.deepEqual(
     plugin.auth.options.map((item) => item.key),
-    ["auto_start", "debug"],
+    ["debug"],
   );
   assert.equal(plugin.auth.methods.length, 2);
   assert.equal(_internal.PROVIDER, "xiaxiaozhi");
@@ -552,12 +552,7 @@ test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", as
 function makeChatHarness() {
   let hangyanTokenQueue = [];
   let hangyanChatImpl = null;
-  let createdCounter = 0;
   const calls = {
-    createKey: [],
-    deleteKey: [],
-    block: [],
-    stream: [],
     cloudBlock: [],
     cloudStream: [],
     hangyan: [],
@@ -566,29 +561,7 @@ function makeChatHarness() {
   };
   const backend = {
     baseURL: "http://127.0.0.1:18530",
-    mode: undefined,
     ensureRunning: async () => true,
-    createApiKey: async (credentials, name) => {
-      calls.createKey.push({ credentials, name });
-      createdCounter += 1;
-      return { key: `created-key-${createdCounter}`, id: `created-id-${createdCounter}` };
-    },
-    deleteApiKey: async (_credentials, id) => {
-      calls.deleteKey.push(id);
-      return true;
-    },
-    chatLocalBlock: async (key, payload) => {
-      calls.block.push({ key, payload });
-      return jsonResponse({ choices: [{ message: { content: "平台回复" } }] });
-    },
-    chatLocalStream: async (key, payload) => {
-      calls.stream.push({ key, payload });
-      return sseResponse(
-        'data: {"choices":[{"delta":{"content":"流式"}}]}\n\n' +
-          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
-          "data: [DONE]\n\n",
-      );
-    },
     chatPlatformCloudBlock: async (credentials, payload) => {
       calls.cloudBlock.push({ credentials, payload });
       return jsonResponse({
@@ -596,7 +569,7 @@ function makeChatHarness() {
         choices: [
           {
             index: 0,
-            message: { role: "assistant", content: "云端直连回复", reasoning_content: "云端推理" },
+            message: { role: "assistant", content: "平台回复", reasoning_content: "云端推理" },
             finish_reason: "stop",
           },
         ],
@@ -648,14 +621,11 @@ function makeChatHarness() {
     catalog: { models: normalizeCatalog(fallbackCatalog()) },
     usageCache: new Map(),
     usageInFlight: new Map(),
-    localKeys: new Map(),
-    localKeyInFlight: new Map(),
     hangyanTokens: new Map(),
     hangyanTokenInFlight: new Map(),
   };
   const runtime = createChatRuntime({
     backend,
-    options: { localApiKeyName: "Magpie 插件", usageCacheMs: 20000 },
     state,
   });
   async function request(body, headers = {}) {
@@ -683,7 +653,7 @@ function makeChatHarness() {
   };
 }
 
-test("createChatRuntime 将平台模型路由到本地聊天并缓存本地令牌", async () => {
+test("createChatRuntime 将平台模型路由到云端网关并保持会话 ID 稳定", async () => {
   const harness = makeChatHarness();
   const sessionHash = "a".repeat(64);
   const messages = [
@@ -708,12 +678,11 @@ test("createChatRuntime 将平台模型路由到本地聊天并缓存本地令�
   assert.equal(payload.object, "chat.completion");
   assert.equal(payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
   assert.equal(payload.choices[0].message.content, "平台回复");
+  assert.equal(payload.choices[0].message.reasoning_content, "云端推理");
   assert.equal(payload.choices[0].finish_reason, "stop");
-  assert.equal(harness.calls.createKey.length, 1);
-  assert.equal(harness.calls.createKey[0].name, "Magpie 插件");
 
-  const sent = harness.calls.block[0];
-  assert.equal(sent.key, "created-key-1");
+  const sent = harness.calls.cloudBlock[0];
+  assert.equal(sent.credentials.accessToken, "access-1");
   assert.equal(sent.payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
   assert.equal(sent.payload.conversationId, `magpie-s-${"a".repeat(32)}`);
   assert.deepEqual(sent.payload.messages, [
@@ -737,12 +706,11 @@ test("createChatRuntime 将平台模型路由到本地聊天并缓存本地令�
     { [SESSION_ID_HEADER]: sessionHash },
   );
   assert.equal(second.status, 200);
-  assert.equal(harness.calls.createKey.length, 1);
   assert.equal(
-    harness.calls.block[1].payload.conversationId,
+    harness.calls.cloudBlock[1].payload.conversationId,
     sent.payload.conversationId,
   );
-  assert.deepEqual(harness.calls.block[1].payload.messages[1], {
+  assert.deepEqual(harness.calls.cloudBlock[1].payload.messages[1], {
     role: "user",
     content: "第三问",
   });
@@ -756,10 +724,9 @@ test("createChatRuntime 将平台模型路由到本地聊天并缓存本地令�
   );
   assert.equal(third.status, 200);
   assert.equal(
-    harness.calls.block[2].payload.conversationId,
+    harness.calls.cloudBlock[2].payload.conversationId,
     `magpie-s-${"b".repeat(32)}`,
   );
-  assert.equal(harness.calls.createKey.length, 1);
 });
 
 test("createChatRuntime 平台流式请求返回标准 SSE", async () => {
@@ -779,35 +746,19 @@ test("createChatRuntime 平台流式请求返回标准 SSE", async () => {
   const chunks = data.slice(0, -1).map((line) => JSON.parse(line));
   assert.equal(
     chunks.map((chunk) => chunk.choices[0].delta.content ?? "").join(""),
-    "流式",
+    "云端流式",
+  );
+  assert.equal(
+    chunks.map((chunk) => chunk.choices[0].delta.reasoning_content ?? "").join(""),
+    "云端推理",
   );
   assert.equal(chunks.at(-1).choices[0].finish_reason, "stop");
-  assert.equal(harness.calls.stream.length, 1);
-  assert.equal(harness.calls.stream[0].payload.stream, true);
+  assert.equal(harness.calls.cloudStream.length, 1);
+  assert.equal(harness.calls.cloudStream[0].payload.stream, true);
 });
 
-test("createChatRuntime 在账号无令牌管理权限时返回明确的权限错误", async () => {
+test("createChatRuntime 平台模型直连云端网关", async () => {
   const harness = makeChatHarness();
-  harness.backend.createApiKey = async () => {
-    throw Object.assign(new Error("Current user is not allowed to manage API keys."), {
-      status: 403,
-      code: "FORBIDDEN",
-    });
-  };
-  const response = await harness.request({
-    model: "aq-gateway-deepseek-v4-flash_xiamendx",
-    messages: [{ role: "user", content: "hi" }],
-  });
-  assert.equal(response.status, 403);
-  const payload = await response.json();
-  assert.equal(payload.error.code, "LOCAL_KEY_FORBIDDEN");
-  assert.match(payload.error.message, /没有创建本地访问令牌的权限/);
-  assert.equal(response.headers.get("x-magpie-sign-in"), "kept");
-});
-
-test("createChatRuntime 云端模式平台模型直连网关且不创建本地令牌", async () => {
-  const harness = makeChatHarness();
-  harness.backend.mode = "remote";
   const response = await harness.request({
     model: "aq-gateway-deepseek-v4-flash_xiamendx",
     messages: [{ role: "user", content: "hi" }],
@@ -815,19 +766,16 @@ test("createChatRuntime 云端模式平台模型直连网关且不创建本地�
   });
   assert.equal(response.status, 200);
   const payload = await response.json();
-  assert.equal(payload.choices[0].message.content, "云端直连回复");
+  assert.equal(payload.choices[0].message.content, "平台回复");
   assert.equal(payload.choices[0].message.reasoning_content, "云端推理");
-  assert.equal(harness.calls.createKey.length, 0);
-  assert.equal(harness.calls.block.length, 0);
   assert.equal(harness.calls.cloudBlock.length, 1);
   assert.equal(harness.calls.cloudBlock[0].payload.model, "aq-gateway-deepseek-v4-flash_xiamendx");
   assert.equal(harness.calls.cloudBlock[0].payload.messages.length, 1);
   assert.equal("stream" in harness.calls.cloudBlock[0].payload, false);
 });
 
-test("createChatRuntime 云端模式平台流式请求直连网关", async () => {
+test("createChatRuntime 平台流式请求直连云端网关", async () => {
   const harness = makeChatHarness();
-  harness.backend.mode = "remote";
   const response = await harness.request(
     {
       model: "aq-gateway-deepseek-v4-flash_xiamendx",
@@ -855,15 +803,12 @@ test("createChatRuntime 云端模式平台流式请求直连网关", async () =>
     );
   assert.equal(combined.content, "云端流式");
   assert.equal(combined.reasoning, "云端推理");
-  assert.equal(harness.calls.createKey.length, 0);
-  assert.equal(harness.calls.stream.length, 0);
   assert.equal(harness.calls.cloudStream.length, 1);
   assert.equal(harness.calls.cloudStream[0].payload.stream, true);
 });
 
-test("createChatRuntime 云端模式平台模型 401 返回登录失效", async () => {
+test("createChatRuntime 平台模型 401 返回登录失效", async () => {
   const harness = makeChatHarness();
-  harness.backend.mode = "remote";
   harness.backend.chatPlatformCloudBlock = async () =>
     jsonResponse({ error: { message: "登录已失效" } }, 401);
   const response = await harness.request({
@@ -874,29 +819,6 @@ test("createChatRuntime 云端模式平台模型 401 返回登录失效", async 
   const payload = await response.json();
   assert.equal(payload.error.code, "TOKEN_EXPIRED");
   assert.equal(response.headers.get("x-magpie-sign-in"), "expired");
-  assert.equal(harness.calls.createKey.length, 0);
-});
-
-test("createChatRuntime 在本地令牌 401 时重建令牌并重试一次", async () => {
-  const harness = makeChatHarness();
-  let attempts = 0;
-  harness.backend.chatLocalBlock = async (key, payload) => {
-    attempts += 1;
-    harness.calls.block.push({ key, payload });
-    if (attempts === 1) return jsonResponse({ message: "invalid api key" }, 401);
-    return jsonResponse({ choices: [{ message: { content: "重试成功" } }] });
-  };
-  const response = await harness.request({
-    model: "aq-gateway-deepseek-v4-flash_xiamendx",
-    messages: [{ role: "user", content: "hi" }],
-  });
-  assert.equal(response.status, 200);
-  const payload = await response.json();
-  assert.equal(payload.choices[0].message.content, "重试成功");
-  assert.equal(harness.calls.createKey.length, 2);
-  assert.deepEqual(harness.calls.deleteKey, ["created-id-1"]);
-  assert.equal(harness.calls.block[0].key, "created-key-1");
-  assert.equal(harness.calls.block[1].key, "created-key-2");
 });
 
 test("createChatRuntime 直连个人套餐模型并保留工具字段", async () => {
@@ -930,8 +852,7 @@ test("createChatRuntime 直连个人套餐模型并保留工具字段", async ()
   assert.equal(call.body.tools.length, 1);
   assert.equal(call.body.tool_choice, "auto");
   assert.equal("unknown_field" in call.body, false);
-  assert.equal(harness.calls.block.length, 0);
-  assert.equal(harness.calls.createKey.length, 0);
+  assert.equal(harness.calls.cloudBlock.length, 0);
 });
 
 test("createChatRuntime 在个人套餐 401 时刷新 token 并重试", async () => {
@@ -986,7 +907,7 @@ test("createChatRuntime 将个人套餐 403 算力豆不足映射为 quota_excee
   assert.match(payload.error.message, /算力豆已用完/);
 });
 
-test("adaptLocalStreamResponse 取消流时释放上游且不抛 ReferenceError", async () => {
+test("adaptPlatformStreamResponse 取消流时释放上游且不抛 ReferenceError", async () => {
   const encoder = new TextEncoder();
   let upstreamCancelled = false;
   const upstream = new Response(
@@ -1005,12 +926,12 @@ test("adaptLocalStreamResponse 取消流时释放上游且不抛 ReferenceError"
       headers: { "content-type": "text/event-stream; charset=utf-8" },
     },
   );
-  const response = await adaptLocalStreamResponse(upstream, { requestedModel: "m" });
+  const response = await adaptPlatformStreamResponse(upstream, { requestedModel: "m" });
   await response.body.cancel();
   assert.equal(upstreamCancelled, true);
 });
 
-test("adaptLocalStreamResponse 在 signal 中止时取消上游流", async () => {
+test("adaptPlatformStreamResponse 在 signal 中止时取消上游流", async () => {
   const controller = new AbortController();
   const encoder = new TextEncoder();
   let upstreamCancelled = false;
@@ -1030,7 +951,7 @@ test("adaptLocalStreamResponse 在 signal 中止时取消上游流", async () =>
       headers: { "content-type": "text/event-stream; charset=utf-8" },
     },
   );
-  const response = await adaptLocalStreamResponse(upstream, {
+  const response = await adaptPlatformStreamResponse(upstream, {
     requestedModel: "m",
     signal: controller.signal,
   });
@@ -1075,85 +996,6 @@ test("createChatRuntime 拒绝恶意杭研 baseUrl/chatPath 并回退默认地�
   assert.equal(
     harness.calls.hangyan[1].url,
     `${DEFAULT_HANGYAN_BASE_URL}${DEFAULT_HANGYAN_CHAT_PATH}`,
-  );
-});
-
-test("createChatRuntime 并发首次请求只创建一个本地令牌", async () => {
-  const harness = makeChatHarness();
-  let createCalls = 0;
-  let releaseCreate;
-  const gate = new Promise((resolve) => {
-    releaseCreate = resolve;
-  });
-  harness.backend.createApiKey = async (credentials, name) => {
-    createCalls += 1;
-    harness.calls.createKey.push({ credentials, name });
-    await gate;
-    return { key: `shared-key-${createCalls}`, id: `shared-id-${createCalls}` };
-  };
-  const pending = Array.from({ length: 4 }, (_, index) =>
-    harness.request(
-      {
-        model: "aq-gateway-deepseek-v4-flash_xiamendx",
-        messages: [{ role: "user", content: `hi-${index}` }],
-      },
-      { [SESSION_ID_HEADER]: String(index + 1).repeat(64) },
-    ),
-  );
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  releaseCreate();
-  const settled = await Promise.all(pending);
-  assert.equal(createCalls, 1);
-  assert.ok(settled.every((response) => response.status === 200));
-  assert.ok(harness.calls.block.every((call) => call.key === "shared-key-1"));
-});
-
-test("createChatRuntime 并发 401 旋转本地令牌时只创建一次", async () => {
-  const harness = makeChatHarness();
-  harness.auth.localApiKey = "old-key";
-  harness.auth.localApiKeyId = "old-id";
-  harness.credentials.localApiKey = "old-key";
-  harness.credentials.localApiKeyId = "old-id";
-  let createCalls = 0;
-  let releaseCreate;
-  const gate = new Promise((resolve) => {
-    releaseCreate = resolve;
-  });
-  harness.backend.createApiKey = async (credentials, name) => {
-    createCalls += 1;
-    harness.calls.createKey.push({ credentials, name });
-    await gate;
-    return { key: "new-key", id: "new-id" };
-  };
-  harness.backend.chatLocalBlock = async (key, payload) => {
-    harness.calls.block.push({ key, payload });
-    if (key === "old-key") {
-      return jsonResponse({ message: "invalid api key" }, 401);
-    }
-    return jsonResponse({ choices: [{ message: { content: "重试成功" } }] });
-  };
-  const pending = Array.from({ length: 4 }, (_, index) =>
-    harness.request(
-      {
-        model: "aq-gateway-deepseek-v4-flash_xiamendx",
-        messages: [{ role: "user", content: `hi-${index}` }],
-      },
-      { [SESSION_ID_HEADER]: String(index + 1).repeat(64) },
-    ),
-  );
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  releaseCreate();
-  const responses = await Promise.all(pending);
-  assert.equal(createCalls, 1);
-  assert.deepEqual(harness.calls.deleteKey, ["old-id"]);
-  assert.ok(responses.every((response) => response.status === 200));
-  assert.equal(
-    harness.calls.block.filter((call) => call.key === "old-key").length,
-    4,
-  );
-  assert.equal(
-    harness.calls.block.filter((call) => call.key === "new-key").length,
-    4,
   );
 });
 
@@ -1241,17 +1083,13 @@ test("createLoaderOptions 每次 fetch 读取最新 getAuth 凭据", async () =>
   const state = {
     usageCache: new Map(),
     usageInFlight: new Map(),
-    localKeys: new Map(),
-    localKeyInFlight: new Map(),
     hangyanTokens: new Map(),
     hangyanTokenInFlight: new Map(),
   };
   const loader = createLoaderOptions({
     backend,
-    options: { localApiKeyName: "Magpie 插件" },
     state,
     log: () => {},
-    auth: oldAuth,
     getAuth: async () => currentAuth,
   });
   const send = () =>
@@ -1274,14 +1112,14 @@ test("createLoaderOptions 每次 fetch 读取最新 getAuth 凭据", async () =>
   assert.deepEqual(seen, ["access-old", "access-new"]);
 });
 
-test("aggregateLocalBlockPayload 与适配层保留 reasoning 内容", async () => {
+test("aggregatePlatformBlockPayload 与适配层保留 reasoning 内容", async () => {
   assert.equal(
-    aggregateLocalBlockPayload({
+    aggregatePlatformBlockPayload({
       choices: [{ message: { reasoning_content: "仅有思考" } }],
     }),
     "仅有思考",
   );
-  const mixed = await adaptLocalBlockResponse(
+  const mixed = await adaptPlatformBlockResponse(
     jsonResponse({
       choices: [
         { message: { content: "最终答案", reasoning_content: "思考过程" } },
@@ -1294,7 +1132,7 @@ test("aggregateLocalBlockPayload 与适配层保留 reasoning 内容", async () 
   assert.equal(mixedPayload.choices[0].message.content, "最终答案");
   assert.equal(mixedPayload.choices[0].message.reasoning_content, "思考过程");
 
-  const onlyReasoning = await adaptLocalBlockResponse(
+  const onlyReasoning = await adaptPlatformBlockResponse(
     jsonResponse({ choices: [{ message: { reasoning_content: "只有思考" } }] }),
     { requestedModel: "aq-gateway-test" },
   );
@@ -1303,7 +1141,7 @@ test("aggregateLocalBlockPayload 与适配层保留 reasoning 内容", async () 
   assert.equal(onlyPayload.choices[0].message.reasoning_content, "只有思考");
   assert.equal(onlyPayload.choices[0].message.content, "只有思考");
 
-  const sse = await adaptLocalStreamResponse(
+  const sse = await adaptPlatformStreamResponse(
     jsonResponse({
       choices: [{ message: { reasoning_content: "思考", content: "答案" } }],
     }),

@@ -15,7 +15,6 @@ import {
   isAbortError,
   sanitizeMessage,
 } from "./errors.mjs";
-import { attachLocalKey } from "./local-key.mjs";
 import { ENTERPRISE_CALLBACK_PORTS } from "./constants.mjs";
 import {
   renderEnterpriseDonePage,
@@ -241,22 +240,7 @@ async function verifyAndEnrich(backend, credentials, { signal, fallbackTenant } 
   return mergeCurrentUser(credentials, current, fallbackTenant);
 }
 
-async function attachKeyBestEffort(backend, credentials, options, { signal } = {}) {
-  try {
-    const keyInfo = await attachLocalKey(backend, credentials, options, { signal });
-    if (keyInfo.localApiKey) {
-      credentials.localApiKey = keyInfo.localApiKey;
-      credentials.localApiKeyId = keyInfo.localApiKeyId;
-    }
-  } catch (error) {
-    if (error instanceof AuthExpiredError || isAbortError(error) || signal?.aborted) {
-      throw error;
-    }
-  }
-  return credentials;
-}
-
-async function finalizeLocalImport({ backend, options, signal }) {
+async function finalizeLocalImport({ backend, signal }) {
   await backend.ensureRunning({ signal });
   const raw = await backend.getLastLogin({ signal });
   if (!raw) {
@@ -274,11 +258,10 @@ async function finalizeLocalImport({ backend, options, signal }) {
     signal,
     fallbackTenant: initial.tenantId,
   });
-  await attachKeyBestEffort(backend, credentials, options, { signal });
   return toAuthSuccess(credentials);
 }
 
-async function finalizeSmsLogin({ backend, options, raw, signal }) {
+async function finalizeSmsLogin({ backend, raw, signal }) {
   let credentials = normalizeCredentials(raw);
   let lastCredentials = null;
   const hasCritical = () =>
@@ -335,7 +318,6 @@ async function finalizeSmsLogin({ backend, options, raw, signal }) {
       throw error;
     }
   }
-  await attachKeyBestEffort(backend, verified, options, { signal });
   return toAuthSuccess(verified);
 }
 
@@ -376,9 +358,7 @@ async function resolveEnterpriseTenant(backend, options, { signal } = {}) {
   }
 }
 
-async function finalizeEnterpriseLogin(
-  { backend, options, attempt, data, signal },
-) {
+async function finalizeEnterpriseLogin({ backend, attempt, data, signal }) {
   const raw = extractEnterpriseCredentials(data);
   if (!raw) {
     throw new InputError("企业认证未返回登录凭据，请稍后重试。");
@@ -408,7 +388,6 @@ async function finalizeEnterpriseLogin(
     signal,
     fallbackTenant: attempt?.tenantId,
   });
-  await attachKeyBestEffort(backend, verified, options, { signal });
   return toAuthSuccess(verified);
 }
 
@@ -667,7 +646,6 @@ async function startSmsLoginServer({ backend, options, signal }) {
         }
         const success = await finalizeEnterpriseLogin({
           backend,
-          options,
           attempt: activeAttempt,
           data,
           signal: signal ?? undefined,
@@ -903,7 +881,6 @@ async function startSmsLoginServer({ backend, options, signal }) {
           }
           const success = await finalizeEnterpriseLogin({
             backend,
-            options,
             attempt: enterprise,
             data,
             signal: signal ?? undefined,
@@ -991,7 +968,6 @@ async function startSmsLoginServer({ backend, options, signal }) {
         });
         const success = await finalizeSmsLogin({
           backend,
-          options,
           raw,
           signal: signal ?? undefined,
         });
@@ -1153,7 +1129,7 @@ export function createLoginMethods({ backend, options }) {
           callback: async (_code, callbackContext = {}) => {
             const signal = callbackContext?.signal ?? context?.signal;
             try {
-              return await finalizeLocalImport({ backend, options, signal });
+              return await finalizeLocalImport({ backend, signal });
             } catch (error) {
               if (isAbortError(error) || signal?.aborted) throw error;
               return {
@@ -1230,8 +1206,6 @@ export function createRefreshHook({ backend }) {
       if (!changed) return undefined;
       const success = toAuthSuccess(fresh);
       const { type: _type, ...fields } = success;
-      fields.localApiKey = String(storedAuth.localApiKey ?? "");
-      fields.localApiKeyId = String(storedAuth.localApiKeyId ?? "");
       return fields;
     } catch {
       return undefined;

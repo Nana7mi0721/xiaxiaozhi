@@ -44,7 +44,7 @@ test("backend.ensureRunning 复用健康检查结果", async () => {
     },
   });
   const backend = createBackendClient({
-    options: resolveOptions({}, { autoStartBackend: false }),
+    options: resolveOptions({}),
     fetchImpl,
   });
   await backend.ensureRunning();
@@ -55,9 +55,9 @@ test("backend.ensureRunning 复用健康检查结果", async () => {
   assert.equal(healthCalls, 2);
 });
 
-test("backend.ensureRunning 在未运行且关闭自动启动时抛出可读错误", async () => {
+test("backend.ensureRunning 本地模式未运行时抛出可读错误", async () => {
   const backend = createBackendClient({
-    options: resolveOptions({}, { autoStartBackend: false }),
+    options: resolveOptions({}, { backendMode: "local" }),
     fetchImpl: async () => {
       throw new TypeError("fetch failed");
     },
@@ -69,42 +69,6 @@ test("backend.ensureRunning 在未运行且关闭自动启动时抛出可读错�
       error.code === "BACKEND_UNAVAILABLE" &&
       /请先启动厦小智客户端/.test(error.userMessage),
   );
-});
-
-test("backend.ensureRunning 自动以 --hidden 启动最新版客户端", async () => {
-  let healthCalls = 0;
-  const fetchImpl = async (url) => {
-    if (String(url).endsWith("/api/desktop/health")) {
-      healthCalls += 1;
-      return jsonResponse({ status: healthCalls === 1 ? "down" : "ok" });
-    }
-    return jsonResponse({}, 404);
-  };
-  const desktopDir = "D:\\Fake\\fxz";
-  const exePath = `${desktopDir}\\fxz-desktop-xiaxiaozhi.exe`;
-  const spawns = [];
-  const fsImpl = {
-    existsSync: (candidate) => candidate === exePath,
-    statSync: () => ({ isFile: () => true }),
-    readdirSync: () => [],
-  };
-  const spawnImpl = (executable, args, spawnOptions) => {
-    spawns.push({ executable, args, spawnOptions });
-    return { on() {}, unref() {} };
-  };
-  const options = resolveOptions(
-    {},
-    { autoStartBackend: true, desktopPath: desktopDir },
-  );
-  const backend = createBackendClient({ options, fetchImpl, spawnImpl, fsImpl });
-  await backend.ensureRunning();
-  assert.ok(healthCalls >= 2);
-  assert.equal(spawns.length, 1);
-  assert.equal(spawns[0].executable, exePath);
-  assert.deepEqual(spawns[0].args, ["--hidden"]);
-  assert.equal(spawns[0].spawnOptions.windowsHide, true);
-  assert.equal(spawns[0].spawnOptions.detached, true);
-  assert.equal(spawns[0].spawnOptions.stdio, "ignore");
 });
 
 test("backend.ensureRunning 单个调用方取消不会连累并发请求", async () => {
@@ -122,7 +86,7 @@ test("backend.ensureRunning 单个调用方取消不会连累并发请求", asyn
     return jsonResponse({}, 404);
   };
   const backend = createBackendClient({
-    options: resolveOptions({}, { autoStartBackend: false }),
+    options: resolveOptions({}),
     fetchImpl,
   });
   const controllerA = new AbortController();
@@ -135,41 +99,6 @@ test("backend.ensureRunning 单个调用方取消不会连累并发请求", asyn
   releaseHealth();
   assert.equal(await second, true);
   assert.equal(healthCalls, 1);
-});
-
-test("backend.ensureRunning 自定义无效 desktopPath 时不扫描默认目录", async () => {
-  const fetchImpl = async (url) =>
-    String(url).endsWith("/api/desktop/health")
-      ? jsonResponse({ status: "down" })
-      : jsonResponse({}, 404);
-  const falsePositive =
-    "C:\\Program Files\\fxz-desktop-xiaxiaozhi\\fxz-desktop-xiaxiaozhi.exe";
-  const spawns = [];
-  const fsImpl = {
-    existsSync: (candidate) => candidate === falsePositive,
-    statSync: () => ({ isFile: () => true }),
-    readdirSync: () => [],
-  };
-  const spawnImpl = (...args) => {
-    spawns.push(args);
-    return { on() {}, unref() {} };
-  };
-  const backend = createBackendClient({
-    options: resolveOptions(
-      {},
-      { autoStartBackend: true, desktopPath: "D:\\Missing\\fxz" },
-    ),
-    fetchImpl,
-    spawnImpl,
-    fsImpl,
-  });
-  await assert.rejects(
-    () => backend.ensureRunning(),
-    (error) =>
-      error instanceof BackendUnavailableError &&
-      /未找到厦小智客户端可执行文件/.test(error.userMessage),
-  );
-  assert.equal(spawns.length, 0);
 });
 
 test("backend.getLastLogin 识别登录态并容忍缺失", async () => {
@@ -185,7 +114,7 @@ test("backend.getLastLogin 识别登录态并容忍缺失", async () => {
     },
   });
   const backend = createBackendClient({
-    options: resolveOptions({}, { autoStartBackend: false }),
+    options: resolveOptions({}),
     fetchImpl,
   });
   const login = await backend.getLastLogin();
@@ -216,7 +145,7 @@ test("backend 短信接口加密手机号并携带校园版自动注册配置", 
       }),
   });
   const backend = createBackendClient({
-    options: resolveOptions({}, { autoStartBackend: false }),
+    options: resolveOptions({}),
     fetchImpl,
   });
   const sendResult = await backend.sendSmsCode("13800138000");
@@ -247,7 +176,7 @@ test("backend 短信接口加密手机号并携带校园版自动注册配置", 
 });
 
 function makeLoginBackend(overrides = {}) {
-  const calls = { sendSms: [], login: [], currentUser: 0, createKey: [] };
+  const calls = { sendSms: [], login: [], currentUser: 0 };
   const backend = {
     baseURL: "http://127.0.0.1:18530",
     ensureRunning: async () => true,
@@ -275,10 +204,6 @@ function makeLoginBackend(overrides = {}) {
         tenantId: "10",
       };
     },
-    createApiKey: async (_credentials, name) => {
-      calls.createKey.push(name);
-      return { key: "local-key-1", id: "9" };
-    },
     getLastLogin: async () => ({
       access_token: "local-access",
       mac_key: "local-mac",
@@ -293,12 +218,9 @@ function makeLoginBackend(overrides = {}) {
   return { backend, calls };
 }
 
-test("读取本机登录态方法校验并补全账号、创建本地令牌", async () => {
+test("读取本机登录态方法校验并补全账号", async () => {
   const { backend, calls } = makeLoginBackend();
-  const methods = createLoginMethods({
-    backend,
-    options: { localApiKeyName: "Magpie 插件" },
-  });
+  const methods = createLoginMethods({ backend, options: {} });
   const local = methods.find((method) => method.label.includes("本机"));
   const authorization = local.authorize({}, {});
   assert.equal(authorization.url, "");
@@ -311,44 +233,26 @@ test("读取本机登录态方法校验并补全账号、创建本地令牌", as
   assert.equal(result.uid, "1001");
   assert.equal(result.accountId, "厦小智-1001");
   assert.equal(result.displayName, "测试用户");
-  assert.equal(result.localApiKey, "local-key-1");
-  assert.equal(result.localApiKeyId, "9");
   assert.equal(calls.currentUser, 1);
-  assert.deepEqual(calls.createKey, ["Magpie 插件"]);
 });
 
-test("本机登录态缺失时返回 failed，本地令牌创建失败时仍可登录", async () => {
+test("本机登录态缺失时返回 failed", async () => {
   const missing = makeLoginBackend({ getLastLogin: async () => null });
   const missingMethods = createLoginMethods({
     backend: missing.backend,
-    options: { localApiKeyName: "Magpie 插件" },
+    options: {},
   });
   const missingLocal = missingMethods.find((method) => method.label.includes("本机"));
   const failed = await missingLocal.authorize({}, {}).callback("", {});
   assert.equal(failed.type, "failed");
   assert.match(failed.error, /未找到本机厦小智登录态/);
-
-  const keyFailure = makeLoginBackend({
-    createApiKey: async () => {
-      throw new Error("forbidden");
-    },
-  });
-  const keyMethods = createLoginMethods({
-    backend: keyFailure.backend,
-    options: { localApiKeyName: "Magpie 插件" },
-  });
-  const keyLocal = keyMethods.find((method) => method.label.includes("本机"));
-  const succeeded = await keyLocal.authorize({}, {}).callback("", {});
-  assert.equal(succeeded.type, "success");
-  assert.equal(succeeded.localApiKey, "");
-  assert.equal(succeeded.localApiKeyId, "");
 });
 
 test("短信登录本地页面完成状态校验、验证码发送与登录", async () => {
   const { backend, calls } = makeLoginBackend();
   const methods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件" },
+    options: {},
   });
   const sms = methods.find((method) => method.label.includes("短信"));
   const controller = new AbortController();
@@ -432,8 +336,6 @@ test("短信登录本地页面完成状态校验、验证码发送与登录", as
     const result = await callbackPromise;
     assert.equal(result.type, "success");
     assert.equal(result.access, "sms-access");
-    assert.equal(result.localApiKey, "local-key-1");
-    assert.equal(result.localApiKeyId, "9");
     assert.equal(result.uid, "1001");
   } finally {
     controller.abort();
@@ -461,7 +363,7 @@ test("短信登录并发发送验证码只调用一次后端", async () => {
   });
   const methods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件" },
+    options: {},
   });
   const sms = methods.find((method) => method.label.includes("短信"));
   const controller = new AbortController();
@@ -526,7 +428,7 @@ test("短信登录并发提交只调用一次后端登录", async () => {
   });
   const methods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件" },
+    options: {},
   });
   const sms = methods.find((method) => method.label.includes("短信"));
   const controller = new AbortController();
@@ -575,7 +477,7 @@ test("连续两次登录会话立即重开同一固定端口不会串台", async
   const { backend } = makeLoginBackend();
   const firstMethods = createLoginMethods({
     backend,
-    options: { localApiKeyName: "Magpie 插件" },
+    options: {},
   });
   const firstSms = firstMethods.find((method) => method.label.includes("短信"));
   const firstController = new AbortController();
@@ -591,7 +493,6 @@ test("连续两次登录会话立即重开同一固定端口不会串台", async
   const secondMethods = createLoginMethods({
     backend,
     options: {
-      localApiKeyName: "Magpie 插件",
       enterpriseCallbackPorts: [Number(firstUrl.port)],
     },
   });
@@ -611,7 +512,7 @@ test("连续两次登录会话立即重开同一固定端口不会串台", async
   }
 });
 
-test("auth.refresh 在同账号凭据更新时刷新并保留本地令牌", async () => {
+test("auth.refresh 在同账号凭据更新时刷新", async () => {
   const freshExpiresSec = Math.floor(Date.now() / 1000) + 3600;
   let latest = {
     access_token: "fresh-access",
@@ -634,16 +535,12 @@ test("auth.refresh 在同账号凭据更新时刷新并保留本地令牌", asyn
       tenantId: "10",
       userId: "1001",
       displayName: "测试用户",
-      localApiKey: "stored-local-key",
-      localApiKeyId: "stored-local-id",
     }),
   );
   const updated = await refresh(current);
   assert.equal(updated.access, "fresh-access");
   assert.equal(updated.refresh, "fresh-refresh");
   assert.equal("type" in updated, false);
-  assert.equal(updated.localApiKey, "stored-local-key");
-  assert.equal(updated.localApiKeyId, "stored-local-id");
 
   latest = { ...latest, user_id: "2002" };
   assert.equal(await refresh(current), undefined);

@@ -28,17 +28,13 @@ import {
   waitForPromise,
 } from "./http.mjs";
 import {
-  adaptLocalBlockResponse,
-  adaptLocalStreamResponse,
+  adaptPlatformBlockResponse,
+  adaptPlatformStreamResponse,
   buildHangyanPayload,
-  buildLocalChatPayload,
+  buildPlatformChatPayload,
   deriveConversationId,
-  readLocalErrorResponse,
-} from "./local-chat.mjs";
-import {
-  createKeyState,
-  ensureLocalKey,
-} from "./local-key.mjs";
+  readPlatformErrorResponse,
+} from "./platform-chat.mjs";
 import {
   fallbackCatalog,
   resolveModelRoute,
@@ -215,7 +211,7 @@ function formatHangyanError(rawMessage, status) {
   });
 }
 
-export function createChatRuntime({ backend, options, state, log = () => {} }) {
+export function createChatRuntime({ backend, state, log = () => {} }) {
   if (!(state.hangyanTokens instanceof Map)) state.hangyanTokens = new Map();
   if (!(state.localKeys instanceof Map)) state.localKeys = new Map();
 
@@ -381,13 +377,11 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
 
   async function handlePlatformChat({
     credentials,
-    auth,
     body,
     route,
     stream,
     requestHeaders,
     signal,
-    keyState,
   }) {
     const sessionHash = String(requestHeaders.get(SESSION_ID_HEADER) ?? "").trim();
     const conversationId = deriveConversationId({
@@ -396,67 +390,27 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
       messages: body.messages,
       accountId: credentials.uid || credentials.accountId || "",
     });
-    const payload = buildLocalChatPayload({
+    const payload = buildPlatformChatPayload({
       model: route.id,
       messages: body.messages,
       conversationId,
       stream,
     });
-    if (backend.mode === "remote") {
-      const response = stream
-        ? await backend.chatPlatformCloudStream(credentials, payload, { signal })
-        : await backend.chatPlatformCloudBlock(credentials, payload, { signal });
-      if (response.status === 401) {
-        await cancelBody(response);
-        throw new AuthExpiredError();
-      }
-      if (!response.ok) throw await readLocalErrorResponse(response);
-      if (stream) {
-        return adaptLocalStreamResponse(response, {
-          requestedModel: route.id,
-          signal,
-        });
-      }
-      return adaptLocalBlockResponse(response, { requestedModel: route.id });
-    }
-    const activeKeyState =
-      keyState || createKeyState(auth, credentials, state, backend);
-    const requestWithKey = async (localKey) =>
-      stream
-        ? backend.chatLocalStream(localKey, payload, { signal })
-        : backend.chatLocalBlock(localKey, payload, { signal });
-    let localKey = await ensureLocalKey(
-      backend,
-      credentials,
-      auth,
-      activeKeyState,
-      options,
-      state,
-      { signal },
-    );
-    let response = await requestWithKey(localKey);
+    const response = stream
+      ? await backend.chatPlatformCloudStream(credentials, payload, { signal })
+      : await backend.chatPlatformCloudBlock(credentials, payload, { signal });
     if (response.status === 401) {
       await cancelBody(response);
-      localKey = await ensureLocalKey(
-        backend,
-        credentials,
-        auth,
-        activeKeyState,
-        options,
-        state,
-        { forceNew: true, failedKey: localKey, signal },
-      );
-      response = await requestWithKey(localKey);
-      if (response.status === 401) throw await readLocalErrorResponse(response);
+      throw new AuthExpiredError();
     }
-    if (!response.ok) throw await readLocalErrorResponse(response);
+    if (!response.ok) throw await readPlatformErrorResponse(response);
     if (stream) {
-      return adaptLocalStreamResponse(response, {
+      return adaptPlatformStreamResponse(response, {
         requestedModel: route.id,
         signal,
       });
     }
-    return adaptLocalBlockResponse(response, { requestedModel: route.id });
+    return adaptPlatformBlockResponse(response, { requestedModel: route.id });
   }
 
   function modelsResponse() {
@@ -525,13 +479,11 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
       }
       return await handlePlatformChat({
         credentials,
-        auth: context.auth,
         body,
         route,
         stream,
         requestHeaders: request.headers,
         signal: request.signal,
-        keyState: context.keyState,
       });
     } catch (error) {
       if (request.signal?.aborted || isAbortError(error)) throw error;
@@ -565,18 +517,14 @@ export function createChatRuntime({ backend, options, state, log = () => {} }) {
   };
 }
 
-export function createLoaderOptions({ backend, options, state, log, auth, getAuth }) {
-  const initialCredentials = credentialsFromAuth(auth);
-  const keyState = initialCredentials
-    ? createKeyState(auth, initialCredentials, state, backend)
-    : { key: "", id: "", fingerprint: "" };
-  const runtime = createChatRuntime({ backend, options, state, log });
+export function createLoaderOptions({ backend, state, log, getAuth }) {
+  const runtime = createChatRuntime({ backend, state, log });
   return {
     baseURL: `${backend.publicBaseURL || backend.baseURL}/v1`,
-    apiKey: keyState.key || "xiaxiaozhi-local",
+    apiKey: "xiaxiaozhi",
     headers: {},
     fetch: async (input, init) => {
-      let currentAuth = auth;
+      let currentAuth = null;
       if (typeof getAuth === "function") {
         try {
           currentAuth = await getAuth();
@@ -585,13 +533,9 @@ export function createLoaderOptions({ backend, options, state, log, auth, getAut
         }
       }
       const credentials = credentialsFromAuth(currentAuth);
-      const currentKeyState = credentials
-        ? createKeyState(currentAuth, credentials, state, backend)
-        : { key: "", id: "", fingerprint: "" };
       return runtime.handleFetch(input, init, {
         auth: currentAuth,
         credentials,
-        keyState: currentKeyState,
       });
     },
   };
