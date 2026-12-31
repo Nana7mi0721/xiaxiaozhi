@@ -17,6 +17,8 @@ import {
   normalizeFetchError,
   parseJsonResponse,
   parseJsonSafe,
+  readResponseText,
+  setResponseTimeout,
   waitForPromise,
   withTimeout,
 } from "./http.mjs";
@@ -111,6 +113,7 @@ export function createBackendClient({
       timeoutMs = requestTimeoutMs,
       accept = "application/json",
       targetBaseURL = "",
+      deferTimeoutCleanup = false,
     } = {},
   ) {
     let url;
@@ -140,19 +143,24 @@ export function createBackendClient({
     }
     const timed = withTimeout(signal, timeoutMs);
     debugLog("backend request", { method, path: apiPath });
+    let response;
     try {
-      return await fetchImpl(url.href, {
+      response = await fetchImpl(url.href, {
         method,
         headers: requestHeaders,
         body: requestBody,
         signal: timed.signal,
+        redirect: "error",
       });
     } catch (error) {
+      timed.cleanup();
       if (isAbortError(error) || signal?.aborted) throw error;
       throw normalizeFetchError(error);
-    } finally {
+    }
+    if (!deferTimeoutCleanup || !setResponseTimeout(response, timed)) {
       timed.cleanup();
     }
+    return response;
   }
 
   async function plainJson(apiPath, {
@@ -171,9 +179,10 @@ export function createBackendClient({
       signal,
       timeoutMs,
       targetBaseURL,
+      deferTimeoutCleanup: true,
     });
     if (allowMissingData && response.ok) {
-      const text = await response.text();
+      const text = await readResponseText(response, { signal });
       const payload = parseJsonSafe(text);
       if (payload && typeof payload === "object" && "code" in payload) {
         const code = String(payload.code ?? "").trim().toUpperCase();
@@ -192,7 +201,7 @@ export function createBackendClient({
       }
       return payload ?? {};
     }
-    return parseJsonResponse(response, { authMode: false });
+    return parseJsonResponse(response, { authMode: false, signal });
   }
 
   async function checkHealthAt(targetBaseURL, signal, timeoutMs = 1500) {
@@ -203,12 +212,13 @@ export function createBackendClient({
         signal,
         timeoutMs,
         accept: "application/json",
+        deferTimeoutCleanup: true,
       });
       if (!response.ok) {
         await cancelBody(response);
         return false;
       }
-      const text = await response.text();
+      const text = await readResponseText(response, { signal });
       const payload = parseJsonSafe(text);
       if (!payload || typeof payload !== "object") return false;
       const status = String(payload.status ?? "").toLowerCase();
@@ -728,7 +738,7 @@ export function createBackendClient({
   function chatPlatformCloud(
     credentials,
     body,
-    { stream = false, timeoutMs, signal } = {},
+    { stream = false, timeoutMs, signal, deferTimeoutCleanup = false } = {},
   ) {
     return macRequest({
       fetchImpl,
@@ -742,6 +752,7 @@ export function createBackendClient({
       signal,
       networkProfile: options.networkProfile,
       includeMacKey: false,
+      deferTimeoutCleanup,
     });
   }
 
@@ -754,6 +765,7 @@ export function createBackendClient({
       stream: false,
       timeoutMs: Math.max(Number(requestTimeoutMs) || 0, 60_000),
       signal,
+      deferTimeoutCleanup: true,
     });
   }
 
@@ -769,9 +781,17 @@ export function createBackendClient({
         },
         body: JSON.stringify(body),
         signal,
+        redirect: "error",
       });
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw error;
+      const normalized = normalizeFetchError(error);
+      if (normalized?.code === "REDIRECT_BLOCKED") {
+        throw new UpstreamChatError(
+          "厦小智服务返回了非预期的重定向，已拒绝转发凭据。",
+          { status: 502, code: "REDIRECT_BLOCKED" },
+        );
+      }
       throw new UpstreamChatError("个人套餐上游网络连接失败，请检查网络或代理后重试。", {
         status: 502,
         code: "HANGYAN_NETWORK_ERROR",

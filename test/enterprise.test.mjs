@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import http from "node:http";
 import { createBackendClient } from "../src/backend.mjs";
 import { createLoginMethods } from "../src/login.mjs";
 import { resolveOptions } from "../src/options.mjs";
@@ -13,7 +14,8 @@ import {
   normalizeEnterpriseAttempt,
 } from "../src/enterprise.mjs";
 import { renderEnterprisePhonePage, renderLoginPage } from "../src/login-page.mjs";
-import { AuthExpiredError } from "../src/errors.mjs";
+import { adaptPlatformBlockResponse } from "../src/platform-chat.mjs";
+import { AuthExpiredError, BackendUnavailableError } from "../src/errors.mjs";
 
 function jsonResponse(payload, status = 200, headers = {}) {
   return new Response(JSON.stringify(payload), {
@@ -880,5 +882,283 @@ test("企业登录验证凭据返回 401 时不吞掉 AuthExpiredError", async (
   } finally {
     controller.abort();
     await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业回调与短信登录并发时共享登录互斥", async () => {
+  let releaseClaim;
+  let claimStartedResolve;
+  const claimGate = new Promise((resolve) => {
+    releaseClaim = resolve;
+  });
+  const claimStarted = new Promise((resolve) => {
+    claimStartedResolve = resolve;
+  });
+  const { backend, calls } = makeEnterpriseBackend();
+  const claim = backend.claimEnterpriseAttempt;
+  backend.claimEnterpriseAttempt = async (args) => {
+    claimStartedResolve();
+    await claimGate;
+    return claim(args);
+  };
+  const methods = createLoginMethods({
+    backend,
+    options: {
+      enterpriseTenantKeyword: "厦门大学",
+      networkProfile: "school",
+      enterpriseCallbackPorts: [0],
+    },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+
+    const callbackPending = fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${"h".repeat(43)}&state=${calls.attempts[0].state}`,
+    );
+    await claimStarted;
+    const sms = await fetch(`${url.origin}/api/login`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ phone: "13800138000", code: "123456", state }),
+    });
+    assert.equal(sms.status, 409);
+    assert.equal((await sms.json()).ok, false);
+
+    releaseClaim();
+    const callback = await callbackPending;
+    assert.equal(callback.status, 200);
+    assert.match(await callback.text(), /登录成功/);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.uid, "2002");
+    assert.equal(calls.claims.length, 1);
+  } finally {
+    releaseClaim?.();
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业绑定手机与短信登录并发时共享登录互斥", async () => {
+  let releaseBind;
+  let bindStartedResolve;
+  const bindGate = new Promise((resolve) => {
+    releaseBind = resolve;
+  });
+  const bindStarted = new Promise((resolve) => {
+    bindStartedResolve = resolve;
+  });
+  const { backend, calls } = makeEnterpriseBackend({
+    claimEnterpriseAttempt: async () => ({
+      status: "NEED_PHONE",
+      displayName: "厦大老师",
+    }),
+  });
+  const bind = backend.bindEnterprisePhone;
+  backend.bindEnterprisePhone = async (...args) => {
+    bindStartedResolve();
+    await bindGate;
+    return bind(...args);
+  };
+  const methods = createLoginMethods({
+    backend,
+    options: {
+      enterpriseTenantKeyword: "厦门大学",
+      networkProfile: "school",
+      enterpriseCallbackPorts: [0],
+    },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    const callback = await fetch(
+      `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${"j".repeat(43)}&state=${calls.attempts[0].state}`,
+    );
+    assert.equal(callback.status, 200);
+    assert.match(await callback.text(), /绑定手机/);
+
+    const bindPending = fetch(`${url.origin}/api/enterprise/bind-phone`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        phone: "13800138000",
+        code: "123456",
+        state,
+      }),
+    });
+    await bindStarted;
+    const sms = await fetch(`${url.origin}/api/login`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ phone: "13800138000", code: "123456", state }),
+    });
+    assert.equal(sms.status, 409);
+    assert.equal((await sms.json()).ok, false);
+
+    releaseBind();
+    const bound = await bindPending;
+    assert.equal(bound.status, 200);
+    assert.equal((await bound.json()).ok, true);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.uid, "2002");
+    assert.equal(calls.binds.length, 1);
+  } finally {
+    releaseBind?.();
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("平台非流式响应体挂起受 60 秒兜底超时控制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let cancelled = false;
+    const body = new ReadableStream({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const backend = createBackendClient({
+      options: resolveOptions(
+        {},
+        {
+          backendMode: "remote",
+          remoteBackendURL: "https://fxz.example.com",
+          requestTimeoutMs: 1000,
+        },
+      ),
+      fetchImpl: async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const response = await backend.chatPlatformCloudBlock(
+      { accessToken: "cloud-access", macKey: "cloud-mac", tenantId: "10" },
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+    );
+    let settled = false;
+    const pending = adaptPlatformBlockResponse(response, { requestedModel: "m" });
+    pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(59_000);
+    assert.equal(settled, false);
+    t.mock.timers.tick(1_000);
+    await assert.rejects(
+      () => pending,
+      (error) =>
+        error instanceof BackendUnavailableError &&
+        error.code === "BACKEND_UNAVAILABLE" &&
+        /请求超时/.test(error.userMessage),
+    );
+    assert.equal(cancelled, true);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+function listenOnLoopback(server) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve(server.address().port);
+    });
+  });
+}
+
+function closeServer(server) {
+  if (!server.listening) return Promise.resolve();
+  return new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  });
+}
+
+test("凭据请求阻断跨源 302 且不向目标主机转发请求", async () => {
+  let targetHits = 0;
+  const target = http.createServer((_req, res) => {
+    targetHits += 1;
+    res.end("trap");
+  });
+  const targetPort = await listenOnLoopback(target);
+  const source = http.createServer((_req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.1:${targetPort}/trap` });
+    res.end();
+  });
+  const sourcePort = await listenOnLoopback(source);
+  try {
+    const sourceURL = `http://127.0.0.1:${sourcePort}`;
+    const backend = createBackendClient({
+      options: resolveOptions(
+        {},
+        {
+          backendMode: "local",
+          backendURL: sourceURL,
+          remoteBackendURL: sourceURL,
+          requestTimeoutMs: 1000,
+        },
+      ),
+    });
+    const credentials = {
+      accessToken: "redirect-access",
+      macKey: "redirect-mac",
+      refreshToken: "redirect-refresh",
+      tenantId: "10",
+      expires: Date.now() + 3600000,
+    };
+    await assert.rejects(
+      () => backend.getLastLogin(),
+      (error) => error?.code === "REDIRECT_BLOCKED",
+    );
+    await assert.rejects(
+      () => backend.getCurrentUser(credentials),
+      (error) => error?.code === "REDIRECT_BLOCKED",
+    );
+    await assert.rejects(
+      () =>
+        backend.chatPlatformCloudBlock(credentials, {
+          model: "m",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      (error) => error?.code === "REDIRECT_BLOCKED",
+    );
+    await assert.rejects(
+      () =>
+        backend.chatHangyan({
+          url: `${sourceURL}/hangyan`,
+          token: "hangyan-token",
+          body: { messages: [] },
+          stream: false,
+        }),
+      (error) => error?.code === "REDIRECT_BLOCKED",
+    );
+    assert.equal(targetHits, 0);
+  } finally {
+    await closeServer(source);
+    await closeServer(target);
   }
 });

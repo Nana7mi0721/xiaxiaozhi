@@ -12,6 +12,32 @@ import {
   isAuthFailureCode,
 } from "./errors.mjs";
 
+export const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
+export const RESPONSE_TIMEOUT_SYMBOL = Symbol.for("xiaxiaozhi.responseTimeout");
+
+const responseTimeouts = new WeakMap();
+
+export function setResponseTimeout(response, timed) {
+  if (
+    !response ||
+    (typeof response !== "object" && typeof response !== "function")
+  ) {
+    return false;
+  }
+  responseTimeouts.set(response, timed);
+  return true;
+}
+
+function getResponseTimeout(response) {
+  if (
+    !response ||
+    (typeof response !== "object" && typeof response !== "function")
+  ) {
+    return undefined;
+  }
+  return responseTimeouts.get(response) ?? response?.[RESPONSE_TIMEOUT_SYMBOL];
+}
+
 export function isLoopbackHost(hostname) {
   const host = String(hostname ?? "")
     .trim()
@@ -93,6 +119,7 @@ export function withTimeout(signal, timeoutMs) {
     timer = setTimeout(() => {
       controller.abort(new DOMException("Request timed out", "TimeoutError"));
     }, timeoutMs);
+    timer.unref?.();
   }
   return {
     signal: controller.signal,
@@ -169,18 +196,123 @@ function unwrapEnvelope(payload) {
 }
 
 export async function cancelBody(response) {
+  getResponseTimeout(response)?.cleanup?.();
   try {
-    await response?.body?.cancel?.();
+    void Promise.resolve(response?.body?.cancel?.()).catch(() => {});
   } catch {}
 }
 
-export async function parseJsonResponse(response, { authMode = false } = {}) {
+export async function readResponseText(
+  response,
+  { signal, maxBytes = MAX_RESPONSE_BODY_BYTES } = {},
+) {
+  const timed = getResponseTimeout(response);
+  const effectiveSignal = timed?.signal ?? signal;
+  const abortReason = () =>
+    effectiveSignal?.reason ?? new DOMException("Aborted", "AbortError");
+  let bodyCancelled = false;
+  const cancelBodyOnce = (reason) => {
+    if (bodyCancelled) return;
+    bodyCancelled = true;
+    try {
+      void Promise.resolve(response?.body?.cancel?.(reason)).catch(() => {});
+    } catch {}
+  };
+  try {
+    if (effectiveSignal?.aborted) {
+      cancelBodyOnce(abortReason());
+      throw abortReason();
+    }
+    if (response?.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      let totalBytes = 0;
+      let completed = false;
+      let readerCancelled = false;
+      const cancelReader = (reason) => {
+        if (readerCancelled) return;
+        readerCancelled = true;
+        try {
+          void Promise.resolve(reader.cancel(reason)).catch(() => {});
+        } catch {}
+      };
+      const onAbort = () => cancelReader(abortReason());
+      if (effectiveSignal) {
+        effectiveSignal.addEventListener("abort", onAbort, { once: true });
+      }
+      try {
+        while (true) {
+          const { done, value } = await waitForPromise(reader.read(), effectiveSignal);
+          if (done) {
+            completed = true;
+            break;
+          }
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            cancelReader();
+            throw new ApiError({
+              status: 502,
+              code: "RESPONSE_TOO_LARGE",
+              message: "厦小智服务响应过大，已中断。",
+            });
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        return text;
+      } finally {
+        effectiveSignal?.removeEventListener?.("abort", onAbort);
+        if (!completed) cancelReader();
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    }
+    let completed = false;
+    const onAbort = () => cancelBodyOnce(abortReason());
+    if (effectiveSignal) {
+      effectiveSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const text = await waitForPromise(response.text(), effectiveSignal);
+      completed = true;
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new ApiError({
+          status: 502,
+          code: "RESPONSE_TOO_LARGE",
+          message: "厦小智服务响应过大，已中断。",
+        });
+      }
+      return text;
+    } finally {
+      effectiveSignal?.removeEventListener?.("abort", onAbort);
+      if (!completed) cancelBodyOnce();
+    }
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? abortReason();
+    const reason = effectiveSignal?.aborted ? abortReason() : error;
+    if (reason?.name === "TimeoutError") throw normalizeFetchError(reason);
+    if (effectiveSignal?.aborted || isAbortError(error)) throw abortReason();
+    throw error;
+  } finally {
+    timed?.cleanup?.();
+  }
+}
+
+export async function parseJsonResponse(
+  response,
+  { authMode = false, signal, maxBytes = MAX_RESPONSE_BODY_BYTES } = {},
+) {
   if (authMode && responseIsAuthFailure(response, null)) {
     await cancelBody(response);
     throw new AuthExpiredError();
   }
-  if (response.status === 204) return null;
-  const text = await response.text();
+  if (response.status === 204) {
+    getResponseTimeout(response)?.cleanup?.();
+    return null;
+  }
+  const text = await readResponseText(response, { signal, maxBytes });
   const payload = parseJsonSafe(text);
   if (authMode && responseIsAuthFailure(response, payload)) {
     throw new AuthExpiredError();
@@ -274,6 +406,17 @@ export function normalizeFetchError(error) {
     return new BackendUnavailableError("请求超时，请稍后重试。");
   }
   const message = String(error?.message ?? "");
+  const causeMessage = String(error?.cause?.message ?? "");
+  if (
+    /unexpected redirect|redirect/i.test(message) ||
+    /unexpected redirect|redirect/i.test(causeMessage)
+  ) {
+    return new ApiError({
+      status: 502,
+      code: "REDIRECT_BLOCKED",
+      message: "厦小智服务返回了非预期的重定向，已拒绝转发凭据。",
+    });
+  }
   if (
     error?.code === "ECONNREFUSED" ||
     error?.code === "ENOTFOUND" ||

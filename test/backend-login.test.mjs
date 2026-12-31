@@ -570,3 +570,61 @@ test("auth.refresh 在同账号凭据更新时刷新", async () => {
   });
   assert.equal(await offline(current), undefined);
 });
+
+test("短信空响应不会合并本机旧账号凭据", async () => {
+  const { backend, calls } = makeLoginBackend({
+    loginBySms: async () => ({}),
+  });
+  const methods = createLoginMethods({ backend, options: {} });
+  const sms = methods.find((method) => method.label.includes("短信"));
+  const controller = new AbortController();
+  const session = await sms.authorize({}, { signal: controller.signal });
+  const loginUrl = new URL(session.url);
+  const state = loginUrl.searchParams.get("state");
+  const callbackPromise = session.callback("", {}).catch(() => {});
+  try {
+    const response = await fetch(`${loginUrl.origin}/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-login-state": state },
+      body: JSON.stringify({ phone: "13800138000", code: "123456", state }),
+    });
+    assert.equal(response.status, 400);
+    const payload = await response.json();
+    assert.equal(payload.ok, false);
+    assert.match(payload.error, /无法确认与本机登录态属于同一账号/);
+    assert.equal(calls.currentUser, 0);
+  } finally {
+    controller.abort();
+    await callbackPromise;
+  }
+});
+
+test("短信响应仅在与本机旧账号用户 ID 一致时补全凭据", async () => {
+  const { backend } = makeLoginBackend({
+    loginBySms: async () => ({ userId: "1001" }),
+  });
+  const methods = createLoginMethods({ backend, options: {} });
+  const sms = methods.find((method) => method.label.includes("短信"));
+  const controller = new AbortController();
+  const session = await sms.authorize({}, { signal: controller.signal });
+  const loginUrl = new URL(session.url);
+  const state = loginUrl.searchParams.get("state");
+  const callbackPromise = session.callback("", {}).catch(() => {});
+  try {
+    const response = await fetch(`${loginUrl.origin}/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-login-state": state },
+      body: JSON.stringify({ phone: "13800138000", code: "123456", state }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).ok, true);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "local-access");
+    assert.equal(result.macKey, "local-mac");
+    assert.equal(result.uid, "1001");
+  } finally {
+    controller.abort();
+    await callbackPromise;
+  }
+});

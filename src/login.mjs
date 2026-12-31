@@ -264,6 +264,9 @@ async function finalizeLocalImport({ backend, signal }) {
 async function finalizeSmsLogin({ backend, raw, signal }) {
   let credentials = normalizeCredentials(raw);
   let lastCredentials = null;
+  const rawUserId = String(
+    credentials.userId || credentials.ownerUserId || "",
+  ).trim();
   const hasCritical = () =>
     Boolean(credentials.accessToken && credentials.macKey && credentials.expires);
   if (!hasCritical() || !credentials.tenantId) {
@@ -271,13 +274,15 @@ async function finalizeSmsLogin({ backend, raw, signal }) {
       const last = await backend.getLastLogin({ signal });
       if (last) {
         const candidate = normalizeCredentials(last);
-        const rawUserId = credentials.userId || credentials.ownerUserId;
-        if (!rawUserId || !candidate.userId || rawUserId === candidate.userId) {
+        const candidateUserId = String(
+          candidate.userId || candidate.ownerUserId || "",
+        ).trim();
+        if (rawUserId && candidateUserId && rawUserId === candidateUserId) {
           lastCredentials = candidate;
           credentials = normalizeCredentials(raw, candidate);
         } else if (!hasCritical()) {
           throw new InputError(
-            "登录响应缺少必要凭据，且本机登录态属于其他账号，请重新登录。",
+            "登录响应缺少必要凭据，且无法确认与本机登录态属于同一账号，请重新登录。",
           );
         }
       }
@@ -304,10 +309,15 @@ async function finalizeSmsLogin({ backend, raw, signal }) {
       fallbackTenant: lastCredentials?.tenantId || credentials.tenantId,
     });
   } catch (error) {
+    const candidateUserId = String(
+      lastCredentials?.userId || lastCredentials?.ownerUserId || "",
+    ).trim();
     if (
       error instanceof AuthExpiredError &&
       lastCredentials &&
-      (!credentials.userId || credentials.userId === lastCredentials.userId)
+      rawUserId &&
+      candidateUserId &&
+      rawUserId === candidateUserId
     ) {
       const merged = normalizeCredentials(raw, lastCredentials);
       verified = await verifyAndEnrich(backend, merged, {
@@ -398,8 +408,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
   let port = 0;
   let closed = false;
   let settled = false;
-  let loginInFlight = false;
-  let enterpriseInFlight = false;
+  let authInFlight = false;
   let enterprise = null;
   let resolveResult;
   let rejectResult;
@@ -503,6 +512,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
       (url.pathname === "/api/desktop/auth/enterprise/oauth/callback" ||
         isEnterpriseRelay)
     ) {
+      if (settled || closed) {
+        sendHtml(
+          res,
+          renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
+          nonce,
+        );
+        return;
+      }
       const completion =
         url.searchParams.get("completion") ||
         url.searchParams.get("code") ||
@@ -557,7 +574,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
         );
         return;
       }
-      if (settled) {
+      if (settled || closed) {
         sendHtml(
           res,
           renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
@@ -565,7 +582,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
         );
         return;
       }
-      if (enterpriseInFlight) {
+      if (authInFlight) {
         sendHtml(
           res,
           renderEnterpriseErrorPage({
@@ -578,7 +595,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
         return;
       }
       const activeAttempt = enterprise;
-      enterpriseInFlight = true;
+      authInFlight = true;
       try {
         let data = await backend.claimEnterpriseAttempt({
           attemptId: activeAttempt.attemptId,
@@ -587,6 +604,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
           verifier: activeAttempt.verifier,
           signal: signal ?? undefined,
         });
+        if (settled || closed) {
+          sendHtml(
+            res,
+            renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
+            nonce,
+          );
+          return;
+        }
         if (needsPhoneBinding(data)) {
           activeAttempt.phase = "need_phone";
           activeAttempt.displayName = enterpriseDisplayName(data);
@@ -613,6 +638,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
           } catch (error) {
             if (isAbortError(error) || signal?.aborted) throw error;
           }
+        }
+        if (settled || closed) {
+          sendHtml(
+            res,
+            renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
+            nonce,
+          );
+          return;
         }
         if (needsPhoneBinding(data)) {
           activeAttempt.phase = "need_phone";
@@ -646,6 +679,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
           data,
           signal: signal ?? undefined,
         });
+        if (settled || closed) {
+          sendHtml(
+            res,
+            renderEnterpriseDonePage({ nonce, title: "登录已完成" }),
+            nonce,
+          );
+          return;
+        }
         settled = true;
         sendHtml(
           res,
@@ -682,7 +723,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
           nonce,
         );
       } finally {
-        enterpriseInFlight = false;
+        authInFlight = false;
       }
       return;
     }
@@ -717,12 +758,12 @@ async function startSmsLoginServer({ backend, options, signal }) {
         return;
       }
       if (url.pathname === "/api/enterprise/start") {
-        if (settled) {
+        if (settled || closed) {
           sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
           return;
         }
-        if (enterpriseInFlight) {
-          sendJson(res, 409, { ok: false, error: "正在创建企业登录，请稍候。" });
+        if (authInFlight) {
+          sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
           return;
         }
         if (!callbackPortCandidates.includes(0) && !callbackPortCandidates.includes(port)) {
@@ -733,12 +774,20 @@ async function startSmsLoginServer({ backend, options, signal }) {
           });
           return;
         }
-        enterpriseInFlight = true;
+        authInFlight = true;
         try {
           await backend.ensureRunning({ signal: signal ?? undefined });
+          if (settled || closed) {
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
+          }
           const tenant = await resolveEnterpriseTenant(backend, options, {
             signal: signal ?? undefined,
           });
+          if (settled || closed) {
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
+          }
           const pkce = createEnterprisePkce();
           const redirectUri = `http://127.0.0.1:${port}/api/desktop/auth/enterprise/oauth/callback`;
           const attempt = normalizeEnterpriseAttempt(
@@ -750,6 +799,15 @@ async function startSmsLoginServer({ backend, options, signal }) {
               signal: signal ?? undefined,
             }),
           );
+          if (settled || closed) {
+            try {
+              void backend
+                .cancelEnterpriseAttempt?.(attempt.attemptId, attempt.attemptToken)
+                .catch?.(() => {});
+            } catch {}
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
+          }
           if (enterprise) {
             try {
               void backend
@@ -777,7 +835,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
           const mapped = userFacingError(error, "企业登录启动失败，请稍后重试。");
           sendJson(res, mapped.status, { ok: false, error: mapped.message });
         } finally {
-          enterpriseInFlight = false;
+          authInFlight = false;
         }
         return;
       }
@@ -826,6 +884,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
         return;
       }
       if (url.pathname === "/api/enterprise/bind-phone") {
+        if (settled || closed) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
+        if (authInFlight) {
+          sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
+          return;
+        }
         if (!enterprise) {
           sendJson(res, 400, { ok: false, error: "企业登录事务不存在，请重新开始。" });
           return;
@@ -840,15 +906,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
           sendJson(res, 400, { ok: false, error: "请输入 6 位短信验证码。" });
           return;
         }
-        if (settled) {
-          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
-          return;
-        }
-        if (enterpriseInFlight) {
-          sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
-          return;
-        }
-        enterpriseInFlight = true;
+        authInFlight = true;
         try {
           let data = await backend.bindEnterprisePhone(
             enterprise.attemptId,
@@ -857,6 +915,10 @@ async function startSmsLoginServer({ backend, options, signal }) {
             code,
             { signal: signal ?? undefined },
           );
+          if (settled || closed) {
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
+          }
           let credentials = extractEnterpriseCredentials(data);
           if (!credentials) {
             try {
@@ -867,6 +929,10 @@ async function startSmsLoginServer({ backend, options, signal }) {
               );
               credentials = extractEnterpriseCredentials(data);
             } catch {}
+          }
+          if (settled || closed) {
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
           }
           if (!credentials) {
             const status = enterpriseStatus(data);
@@ -881,6 +947,10 @@ async function startSmsLoginServer({ backend, options, signal }) {
             data,
             signal: signal ?? undefined,
           });
+          if (settled || closed) {
+            sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+            return;
+          }
           settled = true;
           sendJson(res, 200, {
             ok: true,
@@ -898,7 +968,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
           const mapped = userFacingError(error, "手机号绑定失败，请检查验证码后重试。");
           sendJson(res, mapped.status, { ok: false, error: mapped.message });
         } finally {
-          enterpriseInFlight = false;
+          authInFlight = false;
         }
         return;
       }
@@ -938,6 +1008,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
         }
         return;
       }
+      if (settled || closed) {
+        sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+        return;
+      }
+      if (authInFlight) {
+        sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
+        return;
+      }
       const phone = String(body.phone ?? "").trim();
       const code = String(body.code ?? "").trim();
       if (!/^1[3-9]\d{9}$/.test(phone)) {
@@ -948,25 +1026,29 @@ async function startSmsLoginServer({ backend, options, signal }) {
         sendJson(res, 400, { ok: false, error: "请输入 6 位短信验证码。" });
         return;
       }
-      if (settled) {
-        sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
-        return;
-      }
-      if (loginInFlight) {
-        sendJson(res, 409, { ok: false, error: "正在登录，请稍候。" });
-        return;
-      }
-      loginInFlight = true;
+      authInFlight = true;
       try {
         await backend.ensureRunning({ signal: signal ?? undefined });
+        if (settled || closed) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
         const raw = await backend.loginBySms(phone, code, {
           signal: signal ?? undefined,
         });
+        if (settled || closed) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
         const success = await finalizeSmsLogin({
           backend,
           raw,
           signal: signal ?? undefined,
         });
+        if (settled || closed) {
+          sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
+          return;
+        }
         settled = true;
         sendJson(res, 200, {
           ok: true,
@@ -984,7 +1066,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
         const mapped = userFacingError(error, "登录失败，请检查验证码后重试。");
         sendJson(res, mapped.status, { ok: false, error: mapped.message });
       } finally {
-        loginInFlight = false;
+        authInFlight = false;
       }
       return;
     }

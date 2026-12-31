@@ -7,10 +7,12 @@ import {
   isAbortError,
 } from "./errors.mjs";
 import {
+  cancelBody,
   isLoopbackHost,
   joinURL,
   normalizeFetchError,
   parseJsonResponse,
+  setResponseTimeout,
   withTimeout,
 } from "./http.mjs";
 
@@ -109,6 +111,7 @@ export async function macRequest({
   networkProfile = DEFAULT_NETWORK_PROFILE,
   includeMacKey = true,
   includeRefreshToken,
+  deferTimeoutCleanup = false,
 }) {
   if (!auth?.accessToken || !auth?.macKey) throw new AuthExpiredError();
   let url;
@@ -143,19 +146,24 @@ export async function macRequest({
     includeRefreshToken,
   });
   const timed = withTimeout(signal, timeoutMs);
+  let response;
   try {
-    return await fetchImpl(url.href, {
+    response = await fetchImpl(url.href, {
       method,
       headers: requestHeaders,
       body: requestBody,
       signal: timed.signal,
+      redirect: "error",
     });
   } catch (error) {
+    timed.cleanup();
     if (isAbortError(error) || signal?.aborted) throw error;
     throw normalizeFetchError(error);
-  } finally {
+  }
+  if (!deferTimeoutCleanup || !setResponseTimeout(response, timed)) {
     timed.cleanup();
   }
+  return response;
 }
 
 export async function macJson({
@@ -189,12 +197,11 @@ export async function macJson({
     networkProfile,
     includeMacKey,
     includeRefreshToken,
+    deferTimeoutCleanup: true,
   });
   if (response.status === 401 || response.headers.get("x-fxz-auth-failure")) {
-    try {
-      await response.body?.cancel?.();
-    } catch {}
+    await cancelBody(response);
     throw new AuthExpiredError();
   }
-  return parseJsonResponse(response, { authMode: true });
+  return parseJsonResponse(response, { authMode: true, signal });
 }

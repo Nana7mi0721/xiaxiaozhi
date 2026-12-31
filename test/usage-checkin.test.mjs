@@ -822,3 +822,72 @@ test("readUsage 在 signal 已中止时不请求后端", async () => {
   assert.equal(backendCalls, 0);
   assert.equal(state.usageInFlight.size, 0);
 });
+
+test("无 UID 同名账号并发签到按凭据指纹隔离", async () => {
+  const makeAnonymousAuth = (accessToken) =>
+    toAuthSuccess(
+      normalizeCredentials({
+        accessToken,
+        macKey: `mac-${accessToken}`,
+        expires: Date.now() + 3600000,
+        displayName: "厦小智用户",
+        tenantId: "10",
+      }),
+    );
+  const authA = makeAnonymousAuth("anon-access-a");
+  const authB = makeAnonymousAuth("anon-access-b");
+  const backend = makeCheckinBackend();
+  const received = [];
+  backend.receiveActivityGift = async (credentials, payload) => {
+    backend.calls.receive += 1;
+    received.push({ accessToken: credentials.accessToken, payload });
+    return { success: true, amount: 500 };
+  };
+  const hook = createCheckinHook({
+    backend,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  const [first, second] = await Promise.all([
+    hook(async () => authA),
+    hook(async () => authB),
+  ]);
+  assert.equal(first.outcome, "claimed");
+  assert.equal(second.outcome, "claimed");
+  assert.equal(backend.calls.receive, 2);
+  assert.equal(received.length, 2);
+  assert.notEqual(received[0].payload.idempotencyKey, received[1].payload.idempotencyKey);
+  assert.ok(
+    received.every(({ payload }) => /^fp-[a-f0-9]{16}-DAILY-\d{8}$/.test(payload.idempotencyKey)),
+  );
+});
+
+test("签到锁在同一账号切换后端地址时保持共享", async () => {
+  const { auth } = makeAuth("1001");
+  const backend = makeCheckinBackend();
+  let releaseReceive;
+  let receiveStartedResolve;
+  const receiveGate = new Promise((resolve) => {
+    releaseReceive = resolve;
+  });
+  const receiveStarted = new Promise((resolve) => {
+    receiveStartedResolve = resolve;
+  });
+  backend.receiveActivityGift = async () => {
+    backend.calls.receive += 1;
+    receiveStartedResolve();
+    await receiveGate;
+    return { success: true, amount: 500 };
+  };
+  const hook = createCheckinHook({
+    backend,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  const first = hook(async () => auth);
+  await receiveStarted;
+  backend.baseURL = "https://fxz.example.com";
+  const second = hook(async () => auth);
+  releaseReceive();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(backend.calls.receive, 1);
+  assert.equal(firstResult, secondResult);
+});

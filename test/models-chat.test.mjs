@@ -1240,3 +1240,41 @@ test("getHangyanAccess 在 signal 已中止时不请求后端", async () => {
   assert.equal(tokenCalls, 0);
   assert.equal(state.hangyanTokenInFlight.size, 0);
 });
+
+test("getHangyanAccess 无 UID 同名账号按凭据指纹隔离", async () => {
+  const tokenCalls = [];
+  const backend = {
+    baseURL: "http://127.0.0.1:18530",
+    getHangyanToken: async (credentials) => {
+      tokenCalls.push(credentials.accessToken);
+      return {
+        accessToken: `hy-${credentials.accessToken}`,
+        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        baseUrl: "https://ai.soho.komect.com",
+        chatPath: "/v1/chat/completions",
+      };
+    },
+    refreshHangyanToken: async () => ({}),
+  };
+  const state = {
+    hangyanTokens: new Map(),
+    hangyanTokenInFlight: new Map(),
+  };
+  const runtime = createChatRuntime({ backend, options: {}, state });
+  const makeAnonymous = (accessToken) =>
+    normalizeCredentials({
+      accessToken,
+      macKey: `mac-${accessToken}`,
+      expires: Date.now() + 3600000,
+      displayName: "厦小智用户",
+      tenantId: "10",
+    });
+  const [first, second] = await Promise.all([
+    runtime.getHangyanAccess(makeAnonymous("anon-access-a")),
+    runtime.getHangyanAccess(makeAnonymous("anon-access-b")),
+  ]);
+  assert.equal(tokenCalls.length, 2);
+  assert.equal(first.accessToken, "hy-anon-access-a");
+  assert.equal(second.accessToken, "hy-anon-access-b");
+  assert.equal(state.hangyanTokens.size, 2);
+});

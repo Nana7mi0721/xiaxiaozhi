@@ -5,6 +5,7 @@ import {
   SUCCESS_CODES,
 } from "./constants.mjs";
 import {
+  BackendUnavailableError,
   InputError,
   UpstreamChatError,
   isAbortError,
@@ -14,6 +15,7 @@ import {
   extractErrorMessage,
   jsonResponse,
   parseJsonSafe,
+  readResponseText,
 } from "./http.mjs";
 
 const MAX_SSE_BUFFER = 8 * 1024 * 1024;
@@ -549,7 +551,7 @@ function responseFromParts(content, reasoning, requestedModel) {
 export async function adaptPlatformStreamResponse(upstreamResponse, { requestedModel, signal } = {}) {
   const contentType = String(upstreamResponse.headers.get("content-type") ?? "").toLowerCase();
   if (!contentType.includes("text/event-stream")) {
-    const text = await upstreamResponse.text();
+    const text = await readResponseText(upstreamResponse, { signal });
     const payload = parseJsonSafe(text);
     if (payload === null) {
       throw mapPlatformChatError(text, { status: upstreamResponse.status });
@@ -728,8 +730,11 @@ export async function adaptPlatformStreamResponse(upstreamResponse, { requestedM
   return new Response(stream, { status: 200, headers: sseHeaders() });
 }
 
-export async function adaptPlatformBlockResponse(upstreamResponse, { requestedModel } = {}) {
-  const text = await upstreamResponse.text();
+export async function adaptPlatformBlockResponse(
+  upstreamResponse,
+  { requestedModel, signal } = {},
+) {
+  const text = await readResponseText(upstreamResponse, { signal });
   const payload = parseJsonSafe(text);
   if (payload === null) {
     throw new UpstreamChatError("厦小智平台模型返回了无法解析的数据，请稍后重试。", {
@@ -762,11 +767,20 @@ export async function adaptPlatformBlockResponse(upstreamResponse, { requestedMo
   );
 }
 
-export async function readPlatformErrorResponse(response) {
+export async function readPlatformErrorResponse(response, { signal } = {}) {
   let text = "";
   try {
-    text = await response.text();
-  } catch {}
+    text = await readResponseText(response, { signal });
+  } catch (error) {
+    if (
+      isAbortError(error) ||
+      signal?.aborted ||
+      error instanceof BackendUnavailableError ||
+      error?.code === "RESPONSE_TOO_LARGE"
+    ) {
+      throw error;
+    }
+  }
   const payload = parseJsonSafe(text);
   const message =
     payload !== null

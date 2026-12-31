@@ -5,6 +5,7 @@ import {
   SESSION_ID_HEADER,
 } from "./constants.mjs";
 import {
+  credentialFingerprint,
   credentialsFromAuth,
   isCompleteCredentials,
 } from "./credentials.mjs";
@@ -215,14 +216,19 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
   if (!(state.hangyanTokens instanceof Map)) state.hangyanTokens = new Map();
 
   function cachePrefix(credentials) {
-    return `${credentials.uid || credentials.accountId || "account"}|${backend.baseURL}`;
+    const owner = credentials.uid || credentials.ownerUserId || "anon";
+    return `${owner}|${credentialFingerprint(credentials)}|${backend.baseURL}`;
   }
 
   function invalidateUsage(credentials) {
     if (!(state.usageCache instanceof Map)) return;
-    const owner = `${credentials.accountId || credentials.uid || "account"}|`;
+    const fp = credentialFingerprint(credentials);
+    const prefix = credentials.uid ? `${credentials.accountId || credentials.uid}|` : "";
     for (const key of [...state.usageCache.keys()]) {
-      if (String(key).startsWith(owner)) state.usageCache.delete(key);
+      const text = String(key);
+      if ((prefix && text.startsWith(prefix)) || text.endsWith(`|${fp}`)) {
+        state.usageCache.delete(key);
+      }
     }
   }
 
@@ -402,14 +408,17 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
       await cancelBody(response);
       throw new AuthExpiredError();
     }
-    if (!response.ok) throw await readPlatformErrorResponse(response);
+    if (!response.ok) throw await readPlatformErrorResponse(response, { signal });
     if (stream) {
       return adaptPlatformStreamResponse(response, {
         requestedModel: route.id,
         signal,
       });
     }
-    return adaptPlatformBlockResponse(response, { requestedModel: route.id });
+    return adaptPlatformBlockResponse(response, {
+      requestedModel: route.id,
+      signal,
+    });
   }
 
   function modelsResponse() {

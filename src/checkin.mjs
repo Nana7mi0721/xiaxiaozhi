@@ -225,9 +225,13 @@ function inspectClaimResult(result) {
 
 function clearUsageCache(state, credentials) {
   if (!(state.usageCache instanceof Map)) return;
-  const prefix = `${credentials.accountId || credentials.uid || "account"}|`;
+  const fp = credentialFingerprint(credentials);
+  const prefix = credentials.uid ? `${credentials.accountId || credentials.uid}|` : "";
   for (const key of [...state.usageCache.keys()]) {
-    if (String(key).startsWith(prefix)) state.usageCache.delete(key);
+    const text = String(key);
+    if ((prefix && text.startsWith(prefix)) || text.endsWith(`|${fp}`)) {
+      state.usageCache.delete(key);
+    }
   }
 }
 
@@ -249,8 +253,9 @@ export function createCheckinHook({ backend, state }) {
         signIn: "expired",
       };
     }
-    const owner = credentials.uid || credentials.accountId || credentialFingerprint(credentials);
-    const lockKey = `${owner}|${backend.baseURL}`;
+    const fp = credentialFingerprint(credentials);
+    const owner = credentials.uid || credentials.ownerUserId || "anon";
+    const lockKey = `${owner}|${fp}`;
     if (state.checkinLocks.has(lockKey)) {
       return state.checkinLocks.get(lockKey);
     }
@@ -299,7 +304,9 @@ export function createCheckinHook({ backend, state }) {
           };
         }
         const giftType = evaluation.action;
-        const idempotencyKey = `${credentials.uid || credentials.ownerUserId || "user"}-${giftType}-${shanghaiDateKey(now)}`;
+        const idempotencyOwner =
+          credentials.uid || credentials.ownerUserId || `fp-${fp}`;
+        const idempotencyKey = `${idempotencyOwner}-${giftType}-${shanghaiDateKey(now)}`;
         let result;
         try {
           result = await backend.receiveActivityGift(

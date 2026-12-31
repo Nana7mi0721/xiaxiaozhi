@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 import {
   applyMacHeaders,
   createNonce,
+  macJson,
   macRequest,
   signMacRequest,
 } from "../src/mac.mjs";
@@ -23,8 +24,21 @@ import {
   toAuthSuccess,
 } from "../src/credentials.mjs";
 import { resolveOptions } from "../src/options.mjs";
-import { AuthExpiredError, sanitizeMessage } from "../src/errors.mjs";
-import { normalizeBackendURL } from "../src/http.mjs";
+import {
+  ApiError,
+  AuthExpiredError,
+  BackendUnavailableError,
+  sanitizeMessage,
+} from "../src/errors.mjs";
+import {
+  MAX_RESPONSE_BODY_BYTES,
+  normalizeBackendURL,
+  parseJsonResponse,
+  readResponseText,
+  setResponseTimeout,
+  withTimeout,
+} from "../src/http.mjs";
+import { createBackendClient } from "../src/backend.mjs";
 
 test("createNonce 生成时间戳和 8 位大写十六进制后缀", () => {
   assert.match(createNonce(1700000000123), /^1700000000123:[0-9A-F]{8}$/);
@@ -516,4 +530,196 @@ test("resolveOptions 动态开关随 Magpie 选项实时变化", () => {
   const fixed = resolveOptions(input, { debug: false });
   debug = true;
   assert.equal(fixed.debug, false);
+});
+
+function makeHangingResponse({ status = 200, headers = {} } = {}) {
+  let cancelled = false;
+  const body = new ReadableStream({
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = new Response(body, { status, headers });
+  return { response, wasCancelled: () => cancelled };
+}
+
+test("readResponseText 在 signal 中止时取消响应体并立即拒绝", async () => {
+  const hanging = makeHangingResponse();
+  const controller = new AbortController();
+  const pending = readResponseText(hanging.response, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+  assert.equal(hanging.wasCancelled(), true);
+});
+
+test("readResponseText 保留调用方 TimeoutError reason", async () => {
+  const hanging = makeHangingResponse();
+  const controller = new AbortController();
+  const reason = new DOMException("caller timeout", "TimeoutError");
+  const pending = readResponseText(hanging.response, { signal: controller.signal });
+  controller.abort(reason);
+  await assert.rejects(() => pending, (error) => error === reason);
+  assert.equal(hanging.wasCancelled(), true);
+});
+
+test("readResponseText 的 reader 路径中止只取消一次", async () => {
+  let cancelCalls = 0;
+  const reader = {
+    read: () => new Promise(() => {}),
+    cancel: () => {
+      cancelCalls += 1;
+      return Promise.resolve();
+    },
+    releaseLock() {},
+  };
+  const response = { body: { getReader: () => reader } };
+  const controller = new AbortController();
+  const pending = readResponseText(response, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+  assert.equal(cancelCalls, 1);
+});
+
+test("readResponseText 的 text fallback 中止会取消简化响应体", async () => {
+  let cancelled = false;
+  const response = {
+    body: {
+      cancel() {
+        cancelled = true;
+        return Promise.resolve();
+      },
+    },
+    text: () => new Promise(() => {}),
+  };
+  const controller = new AbortController();
+  const pending = readResponseText(response, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+  assert.equal(cancelled, true);
+});
+
+test("readResponseText 的 text fallback 内部超时会取消简化响应体", async () => {
+  let cancelled = false;
+  const response = {
+    body: {
+      cancel() {
+        cancelled = true;
+        return Promise.resolve();
+      },
+    },
+    text: () => new Promise(() => {}),
+  };
+  setResponseTimeout(response, withTimeout(undefined, 20));
+  await assert.rejects(
+    () => readResponseText(response),
+    (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+  );
+  assert.equal(cancelled, true);
+});
+
+test("readResponseText 不等待上游 cancel 完成", async () => {
+  let cancelStarted = false;
+  const body = new ReadableStream({
+    cancel() {
+      cancelStarted = true;
+      return new Promise(() => {});
+    },
+  });
+  const controller = new AbortController();
+  const pending = readResponseText(new Response(body), { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+  assert.equal(cancelStarted, true);
+});
+
+test("macJson 在响应头返回后仍受超时控制并取消 body", async () => {
+  const hanging = makeHangingResponse({ headers: { "content-type": "application/json" } });
+  await assert.rejects(
+    () =>
+      macJson({
+        fetchImpl: async () => hanging.response,
+        baseURL: "http://127.0.0.1:18530",
+        auth: { accessToken: "access", macKey: "mac" },
+        path: "/api/test",
+        timeoutMs: 20,
+      }),
+    (error) =>
+      error instanceof BackendUnavailableError &&
+      error.code === "BACKEND_UNAVAILABLE" &&
+      /请求超时/.test(error.userMessage),
+  );
+  assert.equal(hanging.wasCancelled(), true);
+});
+
+test("macJson 支持冻结 Response 并保留响应体超时", async () => {
+  const hanging = makeHangingResponse({ headers: { "content-type": "application/json" } });
+  const frozen = Object.freeze(hanging.response);
+  await assert.rejects(
+    () =>
+      macJson({
+        fetchImpl: async () => frozen,
+        baseURL: "http://127.0.0.1:18530",
+        auth: { accessToken: "access", macKey: "mac" },
+        path: "/api/test",
+        timeoutMs: 20,
+      }),
+    (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+  );
+  assert.equal(hanging.wasCancelled(), true);
+});
+
+test("macJson 外部中止会取消仍在读取的响应体", async () => {
+  const hanging = makeHangingResponse({ headers: { "content-type": "application/json" } });
+  const controller = new AbortController();
+  const pending = macJson({
+    fetchImpl: async () => hanging.response,
+    baseURL: "http://127.0.0.1:18530",
+    auth: { accessToken: "access", macKey: "mac" },
+    path: "/api/test",
+    signal: controller.signal,
+  });
+  controller.abort();
+  await assert.rejects(() => pending, (error) => error?.name === "AbortError");
+  assert.equal(hanging.wasCancelled(), true);
+});
+
+test("plainJson 与健康检查在响应体挂起时受超时控制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const backend = createBackendClient({
+      options: resolveOptions({}, { backendMode: "local" }),
+      fetchImpl: async () => makeHangingResponse().response,
+    });
+    const loginPending = backend.getLastLogin();
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(10_000);
+    await assert.rejects(
+      () => loginPending,
+      (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+    );
+
+    const healthPending = backend.checkHealth();
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1_500);
+    assert.equal(await healthPending, false);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("parseJsonResponse 拒绝超过 4 MiB 的响应体并取消流", async () => {
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(MAX_RESPONSE_BODY_BYTES + 1));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(
+    () => parseJsonResponse(new Response(body, { status: 200 })),
+    (error) => error instanceof ApiError && error.code === "RESPONSE_TOO_LARGE",
+  );
+  assert.equal(cancelled, true);
 });
