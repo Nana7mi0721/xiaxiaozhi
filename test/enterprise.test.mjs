@@ -15,6 +15,7 @@ import {
 } from "../src/enterprise.mjs";
 import { renderEnterprisePhonePage, renderLoginPage } from "../src/login-page.mjs";
 import { adaptPlatformBlockResponse } from "../src/platform-chat.mjs";
+import { cancelBody } from "../src/http.mjs";
 import { AuthExpiredError, BackendUnavailableError } from "../src/errors.mjs";
 
 function jsonResponse(payload, status = 200, headers = {}) {
@@ -348,6 +349,8 @@ test("backend 云端平台模型网关使用 MAC 签名直连 /v1/fxz/completion
   assert.equal(streamCall.headers.get("x-fxz-auth-mac-key"), null);
   assert.equal(streamCall.headers.get("x-fxz-auth-refresh-token"), null);
   assert.ok(streamCall.headers.get("x-install-id"));
+  await cancelBody(block);
+  await stream.text();
 });
 
 test("backend 云端平台模型非流式请求带 60 秒兜底超时", async (t) => {

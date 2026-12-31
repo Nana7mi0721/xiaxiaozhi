@@ -562,6 +562,22 @@ test("readResponseText 保留调用方 TimeoutError reason", async () => {
   assert.equal(hanging.wasCancelled(), true);
 });
 
+test("readResponseText 合并响应超时与调用方 signal", async () => {
+  const hanging = makeHangingResponse();
+  const timed = withTimeout(undefined, 60_000);
+  setResponseTimeout(hanging.response, timed);
+  try {
+    const controller = new AbortController();
+    const reason = new DOMException("caller stopped", "AbortError");
+    const pending = readResponseText(hanging.response, { signal: controller.signal });
+    controller.abort(reason);
+    await assert.rejects(() => pending, (error) => error === reason);
+    assert.equal(hanging.wasCancelled(), true);
+  } finally {
+    timed.cleanup();
+  }
+});
+
 test("readResponseText 的 reader 路径中止只取消一次", async () => {
   let cancelCalls = 0;
   const reader = {

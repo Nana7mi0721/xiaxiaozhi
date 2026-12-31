@@ -119,7 +119,6 @@ export function withTimeout(signal, timeoutMs) {
     timer = setTimeout(() => {
       controller.abort(new DOMException("Request timed out", "TimeoutError"));
     }, timeoutMs);
-    timer.unref?.();
   }
   return {
     signal: controller.signal,
@@ -207,7 +206,10 @@ export async function readResponseText(
   { signal, maxBytes = MAX_RESPONSE_BODY_BYTES } = {},
 ) {
   const timed = getResponseTimeout(response);
-  const effectiveSignal = timed?.signal ?? signal;
+  const effectiveSignal =
+    timed?.signal && signal && timed.signal !== signal
+      ? AbortSignal.any([timed.signal, signal])
+      : (timed?.signal ?? signal);
   const abortReason = () =>
     effectiveSignal?.reason ?? new DOMException("Aborted", "AbortError");
   let bodyCancelled = false;
