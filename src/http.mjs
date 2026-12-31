@@ -106,25 +106,13 @@ export function withTimeout(signal, timeoutMs) {
     return { signal, cleanup() {} };
   }
   const controller = new AbortController();
-  let timer = null;
-  const onAbort = () => {
-    controller.abort(signal?.reason ?? new DOMException("Aborted", "AbortError"));
-  };
-  if (signal?.aborted) {
-    onAbort();
-  } else if (signal) {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-  if (!controller.signal.aborted) {
-    timer = setTimeout(() => {
-      controller.abort(new DOMException("Request timed out", "TimeoutError"));
-    }, timeoutMs);
-  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request timed out", "TimeoutError"));
+  }, timeoutMs);
   return {
-    signal: controller.signal,
+    signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     cleanup() {
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener?.("abort", onAbort);
+      clearTimeout(timer);
     },
   };
 }
@@ -410,8 +398,9 @@ export function normalizeFetchError(error) {
   const message = String(error?.message ?? "");
   const causeMessage = String(error?.cause?.message ?? "");
   if (
-    /unexpected redirect|redirect/i.test(message) ||
-    /unexpected redirect|redirect/i.test(causeMessage)
+    error?.cause?.code === "ERR_UNEXPECTED_REDIRECT" ||
+    /unexpected redirect|redirect count exceeded|redirect mode is set to error/i.test(message) ||
+    /unexpected redirect|redirect count exceeded|redirect mode is set to error/i.test(causeMessage)
   ) {
     return new ApiError({
       status: 502,

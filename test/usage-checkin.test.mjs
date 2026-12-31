@@ -4,6 +4,7 @@ import {
   buildUsage,
   createUsageHook,
   formatNumber,
+  invalidateUsageCache,
   readUsage,
 } from "../src/usage.mjs";
 import {
@@ -14,7 +15,11 @@ import {
   parseBeijingTime,
   shanghaiDateKey,
 } from "../src/checkin.mjs";
-import { normalizeCredentials, toAuthSuccess } from "../src/credentials.mjs";
+import {
+  credentialFingerprint,
+  normalizeCredentials,
+  toAuthSuccess,
+} from "../src/credentials.mjs";
 import {
   ApiError,
   AuthExpiredError,
@@ -484,6 +489,7 @@ test("checkin hook 领取福利、清理余额缓存并返回至次日零点", a
   assert.match(backend.calls.receivedPayload.idempotencyKey, /^1001-DAILY-\d{8}$/);
   assert.equal(state.usageCache.has("厦小智-1001|fp1"), false);
   assert.equal(state.usageCache.has("厦小智-2002|fp2"), true);
+  assert.equal(state.usageEpoch, 1);
 });
 
 test("shanghaiDateKey 按北京时间自然日生成签到幂等键", () => {
@@ -890,4 +896,373 @@ test("签到锁在同一账号切换后端地址时保持共享", async () => {
   const [firstResult, secondResult] = await Promise.all([first, second]);
   assert.equal(backend.calls.receive, 1);
   assert.equal(firstResult, secondResult);
+});
+
+test("checkin hook 将无效或瞬时领取响应抛为重试错误", async () => {
+  const { auth } = makeAuth("1001");
+  const cases = [
+    [false, /领取今日福利返回异常/],
+    ["success", /领取今日福利返回异常/],
+    [[], /领取今日福利返回异常/],
+    [{ success: false, message: "unsuccessful" }, /unsuccessful/],
+    [{ message: "unsuccessful" }, /unsuccessful/],
+    [{ success: false, message: "网络异常" }, /网络异常/],
+  ];
+  for (const [response, expected] of cases) {
+    const backend = makeCheckinBackend();
+    backend.receiveActivityGift = async () => response;
+    const state = { checkinLocks: new Map(), usageCache: new Map() };
+    const hook = createCheckinHook({ backend, state });
+    await assert.rejects(
+      () => hook(async () => auth),
+      (error) => error instanceof ApiError && error.code === "CHECKIN_CLAIM_FAILED" && expected.test(error.message),
+    );
+    assert.equal(state.usageEpoch, undefined);
+  }
+
+  for (const response of [null, undefined, true]) {
+    const backend = makeCheckinBackend();
+    backend.receiveActivityGift = async () => response;
+    const hook = createCheckinHook({
+      backend,
+      state: { checkinLocks: new Map(), usageCache: new Map() },
+    });
+    const result = await hook(async () => auth);
+    assert.equal(result.outcome, "claimed");
+    assert.equal(result.credit, 500);
+  }
+});
+
+test("checkin hook 优先映射已识别业务拒绝", async () => {
+  const { auth } = makeAuth("1001");
+  const cases = [
+    [{ success: true, code: "ALREADY_RECEIVED", amount: 500 }, "done"],
+    [{ success: true, code: "QUOTA_EXHAUSTED", amount: 500 }, "ineligible"],
+    [{ success: false, code: "NOT_ELIGIBLE" }, "ineligible"],
+    [{ success: false, code: "GIFT_DISABLED" }, "inactive"],
+    [
+      { success: false, code: "UNKNOWN", blockReason: "QUOTA_EXHAUSTED" },
+      "ineligible",
+    ],
+  ];
+  for (const [response, outcome] of cases) {
+    const backend = makeCheckinBackend();
+    backend.receiveActivityGift = async () => response;
+    const hook = createCheckinHook({
+      backend,
+      state: { checkinLocks: new Map(), usageCache: new Map() },
+    });
+    const result = await hook(async () => auth);
+    assert.equal(result.outcome, outcome);
+    assert.equal(result.signIn, "kept");
+  }
+});
+
+test("checkin hook 跨上海午夜重采幂等键与 until", async (t) => {
+  const { auth } = makeAuth("1001");
+  const beforeMidnight = Date.parse("2026-12-15T15:59:59Z");
+  const afterMidnight = Date.parse("2026-12-15T16:00:01Z");
+  const times = [
+    beforeMidnight,
+    afterMidnight,
+    afterMidnight,
+    beforeMidnight,
+    afterMidnight,
+    afterMidnight,
+  ];
+  t.mock.method(Date, "now", () => times.shift() ?? afterMidnight);
+
+  const successBackend = makeCheckinBackend();
+  successBackend.receiveActivityGift = async (_credentials, payload) => {
+    successBackend.calls.receive += 1;
+    successBackend.calls.receivedPayload = payload;
+    return { success: true, amount: 500 };
+  };
+  const successHook = createCheckinHook({
+    backend: successBackend,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  const claimed = await successHook(async () => auth);
+  assert.equal(
+    successBackend.calls.receivedPayload.idempotencyKey,
+    "1001-DAILY-20261216",
+  );
+  assert.equal(claimed.until, "2026-12-16T16:00:00.000Z");
+
+  const errorBackend = makeCheckinBackend();
+  errorBackend.receiveActivityGift = async () => {
+    throw new ApiError({
+      status: 400,
+      code: "ALREADY_RECEIVED",
+      message: "已领取",
+    });
+  };
+  const errorHook = createCheckinHook({
+    backend: errorBackend,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+  const done = await errorHook(async () => auth);
+  assert.equal(done.outcome, "done");
+  assert.equal(done.until, "2026-12-16T16:00:00.000Z");
+});
+
+test("checkin 资格查询跨午夜返回 done 时使用未来 until", async (t) => {
+  const { auth } = makeAuth("1001");
+  const beforeMidnight = Date.parse("2026-12-15T15:59:59Z");
+  const afterMidnight = Date.parse("2026-12-15T16:00:01Z");
+  let current = beforeMidnight;
+  t.mock.method(Date, "now", () => current);
+  const backend = makeCheckinBackend();
+  backend.getActivityEligibility = async () => {
+    backend.calls.eligibility += 1;
+    current = afterMidnight;
+    return {
+      showActivity: true,
+      firstGift: { canReceive: false, receivedToday: true },
+      dailyGift: { canReceive: false, received: false, receivedToday: false },
+    };
+  };
+  const hook = createCheckinHook({
+    backend,
+    state: { checkinLocks: new Map(), usageCache: new Map() },
+  });
+
+  const result = await hook(async () => auth);
+
+  assert.equal(result.outcome, "done");
+  assert.equal(result.until, "2026-12-16T16:00:00.000Z");
+  assert.ok(Date.parse(result.until) > current);
+});
+
+test("签到与用量时间解析支持无偏移小数秒", () => {
+  const expected = Date.parse("2026-12-14T16:00:00.123Z");
+  assert.equal(parseBeijingTime("2026-12-15 00:00:00.123"), expected);
+  assert.equal(parseBeijingTime("2026-12-15T00:00:00.123456"), expected);
+  const usage = buildUsage({
+    accountInfo: {
+      tokenLimitMonthly: 100,
+      nextResetAt: "2026-12-15 00:00:00.123",
+    },
+  });
+  const monthly = usage.windows.find((item) => item.name === "月度额度");
+  assert.equal(monthly.resetsAt, "2026-12-14T16:00:00.123Z");
+});
+
+test("invalidateUsageCache 按 uid 与凭据指纹精准清理并递增代次", () => {
+  const first = makeAuth("1001").credentials;
+  const second = makeAuth("2002").credentials;
+  const firstFingerprint = credentialFingerprint(first);
+  const secondFingerprint = credentialFingerprint(second);
+  const firstKey = `${first.accountId}|${firstFingerprint}`;
+  const secondKey = `${second.accountId}|${secondFingerprint}`;
+  const state = {
+    usageEpoch: 4,
+    usageCache: new Map([
+      [`${first.accountId}|old-fingerprint`, { at: 0, ttl: 1, value: {} }],
+      [`${second.accountId}|${firstFingerprint}`, { at: 0, ttl: 1, value: {} }],
+      [secondKey, { at: 0, ttl: 1, value: {} }],
+      ["unrelated|fingerprint", { at: 0, ttl: 1, value: {} }],
+    ]),
+  };
+
+  invalidateUsageCache(state, first);
+  assert.equal(state.usageEpoch, 5);
+  assert.equal(state.usageCache.has(firstKey), false);
+  assert.equal(state.usageCache.has(`${first.accountId}|old-fingerprint`), false);
+  assert.equal(
+    state.usageCache.has(`${second.accountId}|${firstFingerprint}`),
+    false,
+  );
+  assert.equal(state.usageCache.has(secondKey), true);
+  assert.equal(state.usageCache.has("unrelated|fingerprint"), true);
+
+  invalidateUsageCache(state, second);
+  assert.equal(state.usageEpoch, 6);
+  assert.equal(state.usageCache.has(secondKey), false);
+  assert.equal(state.usageCache.has("unrelated|fingerprint"), true);
+});
+
+test("invalidateUsageCache 无 UID 时仅按凭据指纹清理", () => {
+  const makeAnonymous = (accessToken) =>
+    normalizeCredentials({
+      accessToken,
+      macKey: `mac-${accessToken}`,
+      expires: Date.now() + 3600000,
+      displayName: "厦小智用户",
+    });
+  const first = makeAnonymous("anon-cache-a");
+  const second = makeAnonymous("anon-cache-b");
+  const firstKey = `${first.accountId}|${credentialFingerprint(first)}`;
+  const secondKey = `${second.accountId}|${credentialFingerprint(second)}`;
+  const state = {
+    usageCache: new Map([
+      [firstKey, { at: 0, ttl: 1, value: {} }],
+      [secondKey, { at: 0, ttl: 1, value: {} }],
+    ]),
+  };
+
+  invalidateUsageCache(state, first);
+  assert.equal(state.usageEpoch, 1);
+  assert.equal(state.usageCache.has(firstKey), false);
+  assert.equal(state.usageCache.has(secondKey), true);
+});
+
+test("readUsage 在缓存命中前遵守已中止 signal", async () => {
+  let backendCalls = 0;
+  const backend = {
+    ensureRunning: async () => {
+      backendCalls += 1;
+      return true;
+    },
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-aborted-cache",
+    macKey: "mac-aborted-cache",
+    expires: Date.now() + 3600000,
+    userId: "5005",
+    displayName: "缓存中止测试",
+  });
+  const cacheKey = `${credentials.accountId}|${credentialFingerprint(credentials)}`;
+  const cached = { balance: "123 Token", windows: [] };
+  const state = {
+    usageCache: new Map([[cacheKey, { at: Date.now(), ttl: 20000, value: cached }]]),
+    usageInFlight: new Map(),
+  };
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    () =>
+      readUsage({
+        backend,
+        credentials,
+        options: { usageCacheMs: 20000 },
+        state,
+        signal: controller.signal,
+      }),
+    (error) => error?.name === "AbortError",
+  );
+  assert.equal(backendCalls, 0);
+  assert.equal(state.usageCache.get(cacheKey)?.value, cached);
+});
+
+test("readUsage 失效后新调用不复用旧代次单飞", async () => {
+  let releaseFirst;
+  let firstStartedResolve;
+  let secondStartedResolve;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const firstStarted = new Promise((resolve) => {
+    firstStartedResolve = resolve;
+  });
+  const secondStarted = new Promise((resolve) => {
+    secondStartedResolve = resolve;
+  });
+  let summaryCalls = 0;
+  const backend = {
+    ensureRunning: async () => true,
+    getActivitySummary: async () => {
+      summaryCalls += 1;
+      if (summaryCalls === 1) {
+        firstStartedResolve();
+        await firstGate;
+        return { balance: 100 };
+      }
+      secondStartedResolve();
+      return { balance: 200 };
+    },
+    getTokenAccount: async () => null,
+    getHangyanBalance: async () => null,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-epoch-window",
+    macKey: "mac-epoch-window",
+    expires: Date.now() + 3600000,
+    userId: "6007",
+    displayName: "代次窗口测试",
+  });
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  const firstRead = readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  await firstStarted;
+  invalidateUsageCache(state, credentials);
+  const secondRead = readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  await secondStarted;
+  releaseFirst();
+
+  const [first, second] = await Promise.all([firstRead, secondRead]);
+  assert.equal(first.balance, "100 Token");
+  assert.equal(second.balance, "200 Token");
+  assert.equal(summaryCalls, 2);
+  assert.equal(state.usageInFlight.size, 0);
+});
+
+test("readUsage 失效后的旧请求不会回填缓存", async () => {
+  let releaseFirst;
+  let firstStartedResolve;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const firstStarted = new Promise((resolve) => {
+    firstStartedResolve = resolve;
+  });
+  let summaryCalls = 0;
+  const backend = {
+    ensureRunning: async () => true,
+    getActivitySummary: async () => {
+      summaryCalls += 1;
+      if (summaryCalls === 1) {
+        firstStartedResolve();
+        await firstGate;
+        return { balance: 100 };
+      }
+      return { balance: 200 };
+    },
+    getTokenAccount: async () => null,
+    getHangyanBalance: async () => null,
+  };
+  const credentials = normalizeCredentials({
+    accessToken: "access-epoch",
+    macKey: "mac-epoch",
+    expires: Date.now() + 3600000,
+    userId: "6006",
+    displayName: "代次测试",
+  });
+  const cacheKey = `${credentials.accountId}|${credentialFingerprint(credentials)}`;
+  const state = { usageCache: new Map(), usageInFlight: new Map() };
+  const firstRead = readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  await firstStarted;
+  invalidateUsageCache(state, credentials);
+  releaseFirst();
+
+  const first = await firstRead;
+  assert.equal(first.balance, "100 Token");
+  assert.equal(state.usageEpoch, 1);
+  assert.equal(state.usageCache.has(cacheKey), false);
+  assert.equal(state.usageInFlight.size, 0);
+
+  const second = await readUsage({
+    backend,
+    credentials,
+    options: { usageCacheMs: 20000 },
+    state,
+  });
+  assert.equal(second.balance, "200 Token");
+  assert.equal(summaryCalls, 2);
+  assert.equal(state.usageCache.get(cacheKey)?.value, second);
 });

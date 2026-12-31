@@ -23,8 +23,10 @@ import {
   extractErrorMessage,
   joinURL,
   jsonResponse,
+  MAX_RESPONSE_BODY_BYTES,
   openAiErrorResponse,
   parseJsonSafe,
+  readResponseText,
   sanitizeOutgoingHeaders,
   waitForPromise,
 } from "./http.mjs";
@@ -40,6 +42,10 @@ import {
   fallbackCatalog,
   resolveModelRoute,
 } from "./models.mjs";
+import { invalidateUsageCache } from "./usage.mjs";
+
+const MAX_INCOMING_BODY_BYTES = MAX_RESPONSE_BODY_BYTES;
+const MAX_HANGYAN_TOKENS = 64;
 
 function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -92,34 +98,83 @@ function expiresAtSeconds(value, nowSec) {
   return number > 1e12 ? number / 1000 : number;
 }
 
-async function readIncomingText(body) {
+async function readIncomingText(body, signal) {
+  const abortReason = () => signal?.reason ?? new DOMException("Aborted", "AbortError");
+  const checkAbort = () => {
+    if (signal?.aborted) throw abortReason();
+  };
+  const checkSize = (size) => {
+    if (size > MAX_INCOMING_BODY_BYTES) {
+      throw new InputError("请求体过大，已中断。");
+    }
+  };
+  checkAbort();
   if (body === undefined || body === null) return "";
-  if (typeof body === "string") return body;
-  if (body instanceof Uint8Array) return new TextDecoder().decode(body);
-  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
+  if (typeof body === "string") {
+    checkSize(Buffer.byteLength(body, "utf8"));
+    return body;
+  }
+  if (body instanceof Uint8Array) {
+    checkSize(body.byteLength);
+    return new TextDecoder().decode(body);
+  }
+  if (body instanceof ArrayBuffer) {
+    checkSize(body.byteLength);
+    return new TextDecoder().decode(new Uint8Array(body));
+  }
   if (typeof body?.getReader === "function") {
+    checkAbort();
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let text = "";
+    let totalBytes = 0;
+    let completed = false;
+    let readerCancelled = false;
+    const cancelReader = (reason) => {
+      if (readerCancelled) return;
+      readerCancelled = true;
+      try {
+        void Promise.resolve(reader.cancel(reason)).catch(() => {});
+      } catch {}
+    };
+    const onAbort = () => cancelReader(abortReason());
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+        checkAbort();
+        const { done, value } = await waitForPromise(reader.read(), signal);
+        if (done) {
+          completed = true;
+          break;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_INCOMING_BODY_BYTES) {
+          cancelReader();
+          throw new InputError("请求体过大，已中断。");
+        }
         text += decoder.decode(value, { stream: true });
       }
       text += decoder.decode();
       return text;
+    } catch (error) {
+      if (signal?.aborted) throw abortReason();
+      throw error;
     } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (!completed) cancelReader();
       try {
         reader.releaseLock();
       } catch {}
     }
   }
-  return String(body);
+  checkAbort();
+  const text = String(body);
+  checkSize(Buffer.byteLength(text, "utf8"));
+  return text;
 }
 
-async function parseIncomingBody(body) {
-  const text = await readIncomingText(body);
+async function parseIncomingBody(body, signal) {
+  const text = await readIncomingText(body, signal);
   if (!text.trim()) throw new InputError("请求体不能为空。");
   let parsed;
   try {
@@ -221,14 +276,41 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
   }
 
   function invalidateUsage(credentials) {
-    if (!(state.usageCache instanceof Map)) return;
-    const fp = credentialFingerprint(credentials);
-    const prefix = credentials.uid ? `${credentials.accountId || credentials.uid}|` : "";
-    for (const key of [...state.usageCache.keys()]) {
-      const text = String(key);
-      if ((prefix && text.startsWith(prefix)) || text.endsWith(`|${fp}`)) {
-        state.usageCache.delete(key);
+    invalidateUsageCache(state, credentials);
+  }
+
+  function catalogKey(credentials) {
+    const account = credentials.uid || credentials.accountId || "account";
+    return `${account}|${credentialFingerprint(credentials)}|${backend.baseURL}`;
+  }
+
+  function currentCatalog(credentials) {
+    if (!credentials || !isCompleteCredentials(credentials)) return fallbackCatalog();
+    if (state.catalog?.key !== catalogKey(credentials)) return fallbackCatalog();
+    if (!Array.isArray(state.catalog.models) || !state.catalog.models.length) {
+      return fallbackCatalog();
+    }
+    return state.catalog.models;
+  }
+
+  function pruneHangyanTokens(state, { keepKey = "" } = {}) {
+    const tokens = state.hangyanTokens;
+    const minExpiresAtSec = Date.now() / 1000;
+    for (const [key, entry] of [...tokens.entries()]) {
+      if (key !== keepKey && !(Number(entry?.expiresAtSec) > minExpiresAtSec)) {
+        tokens.delete(key);
       }
+    }
+    while (tokens.size > MAX_HANGYAN_TOKENS) {
+      let candidate = null;
+      for (const key of tokens.keys()) {
+        if (key !== keepKey) {
+          candidate = key;
+          break;
+        }
+      }
+      if (candidate === null) break;
+      tokens.delete(candidate);
     }
   }
 
@@ -237,6 +319,7 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     { forceRefresh = false, failedToken = "", signal } = {},
   ) {
     const key = cachePrefix(credentials);
+    pruneHangyanTokens(state, { keepKey: key });
     const cached = state.hangyanTokens.get(key);
     const nowSec = Date.now() / 1000;
     if (!forceRefresh && cached?.accessToken && cached.expiresAtSec > nowSec + 60) {
@@ -263,6 +346,7 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
 
     let task;
     task = (async () => {
+      pruneHangyanTokens(state);
       const current = state.hangyanTokens.get(key);
       const currentNow = Date.now() / 1000;
       if (!forceRefresh && current?.accessToken && current.expiresAtSec > currentNow + 60) {
@@ -320,7 +404,9 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
         chatPath: normalizePath(data.chatPath, DEFAULT_HANGYAN_CHAT_PATH),
         modelsPath: normalizePath(data.modelsPath, DEFAULT_HANGYAN_MODELS_PATH),
       };
+      state.hangyanTokens.delete(key);
       state.hangyanTokens.set(key, entry);
+      pruneHangyanTokens(state, { keepKey: key });
       return entry;
     })().finally(() => {
       if (inFlight.get(key) === task) inFlight.delete(key);
@@ -330,11 +416,8 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     return waitForPromise(task, signal);
   }
 
-  async function hangyanErrorFromResponse(response) {
-    let text = "";
-    try {
-      text = await response.text();
-    } catch {}
+  async function hangyanErrorFromResponse(response, { signal } = {}) {
+    const text = await readResponseText(response, { signal });
     const payload = parseJsonSafe(text);
     const raw =
       payload !== null
@@ -354,6 +437,7 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
       stream,
       signal,
     });
+    if (response.ok) invalidateUsage(credentials);
     if (response.status === 401) {
       await cancelBody(response);
       access = await getHangyanAccess(credentials, {
@@ -369,15 +453,21 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
         stream,
         signal,
       });
+      if (response.ok) invalidateUsage(credentials);
     }
-    if (!response.ok) throw await hangyanErrorFromResponse(response);
+    if (!response.ok) throw await hangyanErrorFromResponse(response, { signal });
     const headers = sanitizeOutgoingHeaders(response.headers);
     headers.set("x-magpie-sign-in", "kept");
     if (!headers.has("content-type")) {
       headers.set("content-type", stream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
     }
-    if (stream) headers.set("cache-control", "no-cache, no-transform");
-    return new Response(response.body, { status: response.status, headers });
+    if (stream) {
+      headers.set("cache-control", "no-cache, no-transform");
+      return new Response(response.body, { status: response.status, headers });
+    }
+    const text = await readResponseText(response, { signal });
+    const responseBody = [204, 205].includes(response.status) ? null : text;
+    return new Response(responseBody, { status: response.status, headers });
   }
 
   async function handlePlatformChat({
@@ -404,6 +494,7 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     const response = stream
       ? await backend.chatPlatformCloudStream(credentials, payload, { signal })
       : await backend.chatPlatformCloudBlock(credentials, payload, { signal });
+    if (response.ok) invalidateUsage(credentials);
     if (response.status === 401) {
       await cancelBody(response);
       throw new AuthExpiredError();
@@ -421,11 +512,8 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     });
   }
 
-  function modelsResponse() {
-    const catalog =
-      Array.isArray(state.catalog?.models) && state.catalog.models.length
-        ? state.catalog.models
-        : fallbackCatalog();
+  function modelsResponse(credentials) {
+    const catalog = currentCatalog(credentials);
     return jsonResponse(
       200,
       {
@@ -446,7 +534,7 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     const credentials =
       context.credentials || credentialsFromAuth(context.auth);
     if (request.method === "GET" && request.url.pathname.endsWith("/models")) {
-      return modelsResponse();
+      return modelsResponse(credentials);
     }
     if (
       request.method !== "POST" ||
@@ -459,23 +547,20 @@ export function createChatRuntime({ backend, state, log = () => {} }) {
     }
     let body;
     try {
-      body = await parseIncomingBody(request.body);
+      body = await parseIncomingBody(request.body, request.signal);
     } catch (error) {
+      if (request.signal?.aborted || isAbortError(error)) throw error;
       return openAiErrorResponse(error);
     }
     const rawModel = typeof body.model === "string" ? body.model.trim() : "";
     if (!rawModel) {
       return openAiErrorResponse(new InputError("请求缺少 model 字段。"));
     }
-    const catalog =
-      Array.isArray(state.catalog?.models) && state.catalog.models.length
-        ? state.catalog.models
-        : fallbackCatalog();
-    const route = resolveModelRoute(rawModel, catalog);
     const stream = body.stream === true;
-    invalidateUsage(credentials);
     try {
       await backend.ensureRunning({ signal: request.signal });
+      const catalog = currentCatalog(credentials);
+      const route = resolveModelRoute(rawModel, catalog);
       if (route.kind === "hangyan") {
         return await handleHangyanChat({
           credentials,

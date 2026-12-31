@@ -757,7 +757,11 @@ export function createBackendClient({
   }
 
   function chatPlatformCloudStream(credentials, body, { signal } = {}) {
-    return chatPlatformCloud(credentials, body, { stream: true, signal });
+    return chatPlatformCloud(credentials, body, {
+      stream: true,
+      timeoutMs: Math.max(Number(requestTimeoutMs) || 0, 60_000),
+      signal,
+    });
   }
 
   function chatPlatformCloudBlock(credentials, body, { signal } = {}) {
@@ -771,8 +775,12 @@ export function createBackendClient({
 
   async function chatHangyan({ url, token, body, stream, signal }) {
     debugLog("hangyan chat request", { path: url });
+    const timed = withTimeout(
+      signal,
+      Math.max(Number(requestTimeoutMs) || 0, 60_000),
+    );
     try {
-      return await fetchImpl(url, {
+      const response = await fetchImpl(url, {
         method: "POST",
         headers: {
           accept: stream ? "text/event-stream" : "application/json",
@@ -780,10 +788,20 @@ export function createBackendClient({
           authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(body),
-        signal,
+        signal: timed?.signal ?? signal,
         redirect: "error",
       });
+      if (stream || !setResponseTimeout(response, timed)) timed.cleanup();
+      return response;
     } catch (error) {
+      timed?.cleanup();
+      if (
+        !signal?.aborted &&
+        timed.signal.aborted &&
+        timed.signal.reason?.name === "TimeoutError"
+      ) {
+        throw new BackendUnavailableError("请求超时，请稍后重试。");
+      }
       if (isAbortError(error) || signal?.aborted) throw error;
       const normalized = normalizeFetchError(error);
       if (normalized?.code === "REDIRECT_BLOCKED") {

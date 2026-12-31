@@ -243,6 +243,14 @@ const MARK_SVG = `
         <circle cx="37" cy="25" r="2.6" fill="#1677FF"/>
       </svg>`;
 
+function replacePlaceholders(template, replacements) {
+  return template.replace(/__[A-Z0-9_]+__/g, (placeholder) =>
+    Object.prototype.hasOwnProperty.call(replacements, placeholder)
+      ? String(replacements[placeholder] ?? "")
+      : placeholder,
+  );
+}
+
 function shell({ title, body, script = "" }) {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -438,9 +446,10 @@ export function renderLoginPage({ nonce, state }) {
         });
       });
     })();`;
-  return shell({ title: "厦小智 × Magpie 登录", body, script })
-    .replaceAll("__NONCE__", nonce)
-    .replaceAll("__STATE__", state);
+  return replacePlaceholders(shell({ title: "厦小智 × Magpie 登录", body, script }), {
+    __NONCE__: nonce,
+    __STATE__: state,
+  });
 }
 
 export function renderEnterprisePhonePage({ nonce, state, displayName = "" }) {
@@ -565,29 +574,32 @@ export function renderEnterprisePhonePage({ nonce, state, displayName = "" }) {
         });
       }
     })();`;
-  return shell({ title: "厦小智企业登录 · 绑定手机号", body, script })
-    .replaceAll("__NONCE__", nonce)
-    .replaceAll("__STATE__", state)
-    .replaceAll(
-      "__ENTERPRISE_ACCOUNT__",
-      name
+  return replacePlaceholders(
+    shell({ title: "厦小智企业登录 · 绑定手机号", body, script }),
+    {
+      __NONCE__: nonce,
+      __STATE__: state,
+      __ENTERPRISE_ACCOUNT__: name
         ? `已识别账号：<strong>${escapeHtml(name)}</strong>`
         : "请绑定手机号以完成厦小智账号开通。",
-    );
+    },
+  );
 }
 
 export function renderEnterpriseDonePage({ nonce, accountName = "", title = "登录成功", message = "" }) {
   const body = `
       <div class="done">
         <div class="check">✓</div>
-        <h2>${escapeHtml(title)}</h2>
+        <h2>__DONE_TITLE__</h2>
         <p>已登录账号：<strong>__ACCOUNT_NAME__</strong></p>
         <p>__DONE_MESSAGE__</p>
       </div>`;
-  return shell({ title: "厦小智企业登录", body })
-    .replaceAll("__NONCE__", nonce)
-    .replaceAll("__ACCOUNT_NAME__", escapeHtml(accountName || "厦小智账号"))
-    .replaceAll("__DONE_MESSAGE__", escapeHtml(message || "请关闭此页面并返回 Magpie。"));
+  return replacePlaceholders(shell({ title: "厦小智企业登录", body }), {
+    __NONCE__: nonce,
+    __DONE_TITLE__: escapeHtml(title),
+    __ACCOUNT_NAME__: escapeHtml(accountName || "厦小智账号"),
+    __DONE_MESSAGE__: escapeHtml(message || "请关闭此页面并返回 Magpie。"),
+  });
 }
 
 export function renderEnterpriseErrorPage({ nonce, state, message = "" }) {
@@ -596,11 +608,13 @@ export function renderEnterpriseErrorPage({ nonce, state, message = "" }) {
         <div class="check error">!</div>
         <h2>企业登录未完成</h2>
         <p>__ERROR_MESSAGE__</p>
-        <p class="more"><a href="/login?state=${encodeURIComponent(state)}">返回登录页</a></p>
+        <p class="more"><a href="/login?state=__ERROR_STATE__">返回登录页</a></p>
       </div>`;
-  return shell({ title: "厦小智企业登录", body })
-    .replaceAll("__NONCE__", nonce)
-    .replaceAll("__ERROR_MESSAGE__", escapeHtml(message || "认证未完成，请返回登录页重新开始。"));
+  return replacePlaceholders(shell({ title: "厦小智企业登录", body }), {
+    __NONCE__: nonce,
+    __ERROR_STATE__: encodeURIComponent(state),
+    __ERROR_MESSAGE__: escapeHtml(message || "认证未完成，请返回登录页重新开始。"),
+  });
 }
 
 function escapeHtml(value) {

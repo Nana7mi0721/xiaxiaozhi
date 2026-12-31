@@ -91,7 +91,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
   const backend = createBackendClient({ options: opts, log });
 
   const catalogKey = (credentials) =>
-    `${credentials.uid || credentials.accountId || "account"}|${credentialFingerprint(credentials)}`;
+    `${credentials.uid || credentials.accountId || "account"}|${credentialFingerprint(credentials)}|${backend.baseURL}`;
 
   async function providerModels(_provider, context = {}) {
     const auth = context?.auth;
@@ -102,7 +102,7 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
         signIn: "expired",
       });
     }
-    const key = catalogKey(credentials);
+    let key = catalogKey(credentials);
     if (
       !context?.refresh &&
       state.catalog?.key === key &&
@@ -112,6 +112,14 @@ export const XiaXiaozhiPlugin = async (input = {}, options = {}) => {
     }
     try {
       await backend.ensureRunning({ signal: context?.signal });
+      key = catalogKey(credentials);
+      if (
+        !context?.refresh &&
+        state.catalog?.key === key &&
+        Date.now() - state.catalog.at < opts.catalogCacheMs
+      ) {
+        return buildProviderModels(state.catalog.models, backend.publicBaseURL);
+      }
       const raw = await backend.getModelOptions(credentials, {
         signal: context?.signal,
       });

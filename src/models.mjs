@@ -157,11 +157,26 @@ export function buildProviderModels(catalog, baseURL) {
   return out;
 }
 
-export function normalizeRequestedModelId(value) {
+export function normalizeRequestedModelId(value, catalog = []) {
   const text = String(value ?? "").trim();
   if (!text) return "";
-  const parts = text.split("/").filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : text;
+  const providerPrefix = "xiaxiaozhi/";
+  const withoutProvider = text.startsWith(providerPrefix)
+    ? text.slice(providerPrefix.length)
+    : text;
+  const models = Array.isArray(catalog) ? catalog : [];
+  const parts = withoutProvider.split("/").filter(Boolean);
+  const tail = parts.length ? parts[parts.length - 1] : text;
+  for (const candidate of new Set([text, withoutProvider, tail])) {
+    if (!candidate) continue;
+    if (
+      models.find((model) => model.id === candidate) ||
+      FALLBACK_MODELS.find((model) => model.id === candidate)
+    ) {
+      return candidate;
+    }
+  }
+  return withoutProvider.includes("/") ? withoutProvider : tail;
 }
 
 export function hangyanUpstreamModel(modelId) {
@@ -172,9 +187,10 @@ export function hangyanUpstreamModel(modelId) {
 }
 
 export function resolveModelRoute(rawModel, catalog = []) {
-  const id = normalizeRequestedModelId(rawModel);
+  const id = normalizeRequestedModelId(rawModel, catalog);
+  const models = Array.isArray(catalog) ? catalog : [];
   const meta =
-    catalog.find((model) => model.id === id) ||
+    models.find((model) => model.id === id) ||
     FALLBACK_MODELS.find((model) => model.id === id) ||
     null;
   const kind =

@@ -22,6 +22,7 @@ import {
   buildPlatformChatPayload,
   buildPlatformMessages,
   deriveConversationId,
+  extractPlatformChunk,
   mapPlatformChatError,
   normalizeContentForPlatform,
   parseSseStream,
@@ -65,6 +66,26 @@ function parseSseData(text) {
     .split("\n")
     .filter((line) => line.startsWith("data: "))
     .map((line) => line.slice(6));
+}
+
+async function readSseFailure(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let error = null;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (caught) {
+    error = caught;
+  } finally {
+    reader.releaseLock();
+  }
+  return { text, error };
 }
 
 test("fallbackCatalog 返回 23 个内置模型副本", () => {
@@ -180,6 +201,53 @@ test("normalizeRequestedModelId、hangyanUpstreamModel 与 resolveModelRoute 路
   assert.equal(hangyan.kind, "hangyan");
   assert.equal(hangyan.upstreamModel, "ydy-glm-5.4");
   assert.equal(hangyan.meta.tag, "个人套餐");
+
+  const rawMatch = resolveModelRoute("xiaxiaozhi/vendor/model", [
+    {
+      id: "xiaxiaozhi/vendor/model",
+      name: "完整 ID 匹配",
+      kind: "platform",
+      context: 1234,
+      image: true,
+      tag: "完整",
+    },
+  ]);
+  assert.equal(rawMatch.id, "xiaxiaozhi/vendor/model");
+  assert.equal(rawMatch.meta.name, "完整 ID 匹配");
+  assert.equal(rawMatch.upstreamModel, "xiaxiaozhi/vendor/model");
+
+  const strippedMatch = resolveModelRoute("xiaxiaozhi/vendor/model", [
+    {
+      id: "vendor/model",
+      name: "去前缀匹配",
+      kind: "platform",
+      context: 4321,
+      image: false,
+      tag: "去前缀",
+    },
+  ]);
+  assert.equal(strippedMatch.id, "vendor/model");
+  assert.equal(strippedMatch.meta.name, "去前缀匹配");
+  assert.equal(strippedMatch.meta.context, 4321);
+  assert.equal(strippedMatch.upstreamModel, "vendor/model");
+  assert.equal(
+    normalizeRequestedModelId("xiaxiaozhi/vendor/model", [{ id: "vendor/model" }]),
+    "vendor/model",
+  );
+
+  const custom = resolveModelRoute(
+    "custom-vendor/aq-gateway-deepseek-v4-flash_xiamendx",
+    [],
+  );
+  assert.equal(custom.id, "aq-gateway-deepseek-v4-flash_xiamendx");
+  assert.equal(custom.meta.id, custom.id);
+  assert.equal(custom.upstreamModel, custom.id);
+  assert.equal(normalizeRequestedModelId("vendor/model"), "vendor/model");
+  assert.equal(
+    normalizeRequestedModelId("xiaxiaozhi/vendor/model", [{ id: "model" }]),
+    "model",
+  );
+
   const unknownHangyan = resolveModelRoute("lingxi-hangyan-unknown", []);
   assert.equal(unknownHangyan.kind, "hangyan");
   assert.equal(unknownHangyan.upstreamModel, "unknown");
@@ -207,9 +275,19 @@ test("buildPlatformMessages 只保留系统提示与当前轮用户消息", () =
   assert.deepEqual(out[0], { role: "system", content: "S1\n\nS2" });
   assert.deepEqual(out[1], {
     role: "user",
-    content: "[工具结果 lookup]\ntool result",
+    content: [
+      { type: "text", text: "latest" },
+      { type: "image_url", image_url: { url: "https://img.example/a.png" } },
+      { type: "text", text: "[工具结果 lookup]\ntool result" },
+    ],
   });
-  assert.equal(JSON.stringify(out[1]).includes("latest"), false);
+  assert.deepEqual(
+    buildPlatformMessages([
+      { role: "user", content: "原始指令" },
+      { role: "function", name: "legacy", content: "函数结果" },
+    ]),
+    [{ role: "user", content: "原始指令\n\n[工具结果 legacy]\n函数结果" }],
+  );
   assert.deepEqual(
     buildPlatformMessages([
       { role: "user", content: "old" },
@@ -288,6 +366,33 @@ test("deriveConversationId 对同一会话与首条消息保持稳定", () => {
   });
   assert.equal(fromMessagesA, fromMessagesB);
   assert.match(fromMessagesA, /^magpie-c-[a-f0-9]{32}$/);
+  const withSystem = deriveConversationId({
+    messages: [
+      { role: "system", content: "系统规则" },
+      { role: "user", content: "第一问" },
+    ],
+    accountId: "u1",
+  });
+  const withOtherSystem = deriveConversationId({
+    messages: [
+      { role: "system", content: "其他规则" },
+      { role: "user", content: "第一问" },
+    ],
+    accountId: "u1",
+  });
+  assert.notEqual(withSystem, withOtherSystem);
+  assert.equal(
+    withSystem,
+    deriveConversationId({
+      messages: [
+        { role: "system", content: "系统规则" },
+        { role: "user", content: "第一问" },
+        { role: "assistant", content: "回答" },
+        { role: "user", content: "第二问" },
+      ],
+      accountId: "u1",
+    }),
+  );
   const random = deriveConversationId({
     messages: [{ role: "assistant", content: "no user" }],
     accountId: "u1",
@@ -378,6 +483,35 @@ test("aggregatePlatformBlockPayload 聚合数据并拒绝空响应", () => {
   );
 });
 
+test("结构化认证错误在块级和流式适配中映射为登录失效", async () => {
+  const payload = { code: "TOKEN_EXPIRED", message: "登录已失效" };
+  const chunk = extractPlatformChunk(payload);
+  assert.equal(chunk.errorCode, "TOKEN_EXPIRED");
+  assert.equal(chunk.error, "登录已失效");
+  assert.equal(extractPlatformChunk({ error: { code: 401, message: "expired" } }).errorCode, "401");
+  const isExpired = (error) =>
+    error?.code === "PLATFORM_AUTH_INVALID" &&
+    error.status === 401 &&
+    error.signIn === "expired";
+  assert.throws(() => aggregatePlatformBlockPayload(payload), isExpired);
+  await assert.rejects(
+    () => adaptPlatformBlockResponse(jsonResponse(payload), { requestedModel: "m" }),
+    isExpired,
+  );
+  await assert.rejects(
+    () => adaptPlatformStreamResponse(jsonResponse(payload), { requestedModel: "m" }),
+    isExpired,
+  );
+  await assert.rejects(
+    () => adaptPlatformStreamResponse(sseResponse(`data: ${JSON.stringify(payload)}\n\n`), {
+      requestedModel: "m",
+    }),
+    isExpired,
+  );
+  const responseError = await readPlatformErrorResponse(jsonResponse(payload));
+  assert.ok(isExpired(responseError));
+});
+
 test("adaptPlatformBlockResponse 转换为标准 chat.completion", async () => {
   const response = await adaptPlatformBlockResponse(
     jsonResponse({ choices: [{ message: { content: "你好" } }] }),
@@ -444,6 +578,71 @@ test("adaptPlatformStreamResponse 将 JSON 上游响应包装为 SSE", async () 
   assert.match(text, /data: \[DONE\]/);
 });
 
+test("adaptPlatformStreamResponse 输出后遇到认证错误时中止流", async () => {
+  const response = await adaptPlatformStreamResponse(
+    sseResponse(
+      'data: {"choices":[{"delta":{"content":"片段"}}]}\n\n' +
+        'data: {"error":{"code":"AUTH_EXPIRED","message":"登录已失效"}}\n\n',
+    ),
+    { requestedModel: "m" },
+  );
+  const { text, error } = await readSseFailure(response);
+  assert.match(text, /片段/);
+  assert.equal(error?.code, "PLATFORM_AUTH_INVALID");
+  assert.equal(error.status, 401);
+  assert.equal(error.signIn, "expired");
+  assert.doesNotMatch(text, /\[流式输出中断\]|\[DONE\]|"finish_reason":"stop"/);
+});
+
+test("adaptPlatformStreamResponse 输出后遇到上游错误时中止流", async () => {
+  const response = await adaptPlatformStreamResponse(
+    sseResponse(
+      'data: {"choices":[{"delta":{"content":"片段"}}]}\n\n' +
+        'data: {"code":"UPSTREAM_ERROR","message":"上游失败"}\n\n',
+    ),
+    { requestedModel: "m" },
+  );
+  const { text, error } = await readSseFailure(response);
+  assert.match(text, /片段/);
+  assert.equal(error?.code, "PLATFORM_UPSTREAM_ERROR");
+  assert.equal(error?.status, 502);
+  assert.doesNotMatch(text, /\[流式输出中断\]|\[DONE\]|"finish_reason":"stop"/);
+});
+
+test("adaptPlatformStreamResponse 在连接中断或缺少结束标记时中止流", async () => {
+  const interrupted = await adaptPlatformStreamResponse(
+    sseResponse('data: {"choices":[{"delta":{"content":"片段"}}]}\n\n'),
+    { requestedModel: "m" },
+  );
+  const incomplete = await readSseFailure(interrupted);
+  assert.equal(incomplete.error?.code, "STREAM_INCOMPLETE");
+  assert.doesNotMatch(incomplete.text, /\[流式输出中断\]|\[DONE\]|"finish_reason":"stop"/);
+
+  const encoder = new TextEncoder();
+  let pulls = 0;
+  const upstream = new Response(
+    new ReadableStream({
+      highWaterMark: 0,
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"片段"}}]}\n\n'),
+          );
+          return;
+        }
+        controller.error(new Error("upstream disconnected"));
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+  const response = await adaptPlatformStreamResponse(upstream, { requestedModel: "m" });
+  const { text, error } = await readSseFailure(response);
+  assert.match(text, /片段/);
+  assert.equal(error?.message, "upstream disconnected");
+  assert.doesNotMatch(text, /\[流式输出中断\]|\[DONE\]|"finish_reason":"stop"/);
+});
+
 test("adaptPlatformStreamResponse 对空流和上游错误返回可读错误", async () => {
   await assert.rejects(
     () => adaptPlatformStreamResponse(sseResponse("data: [DONE]\n\n"), { requestedModel: "m" }),
@@ -493,7 +692,7 @@ test("mapPlatformChatError 与 readPlatformErrorResponse 映射平台聊天错�
   );
   assert.equal(fromResponse.code, "PLATFORM_AUTH_INVALID");
   assert.equal(fromResponse.status, 401);
-  assert.equal(fromResponse.signIn, "kept");
+  assert.equal(fromResponse.signIn, "expired");
 });
 
 test("插件 config、provider.models 与 chat.headers 满足 Magpie 契约", async () => {
@@ -909,6 +1108,48 @@ test("createChatRuntime 将个人套餐 403 算力豆不足映射为 quota_excee
   assert.match(payload.error.message, /算力豆已用完/);
 });
 
+test("adaptPlatformStreamResponse 按下游读取进度拉取上游", async () => {
+  const encoder = new TextEncoder();
+  let upstreamPulls = 0;
+  let upstreamCancelled = false;
+  const upstream = new Response(
+    new ReadableStream({
+      highWaterMark: 0,
+      pull(controller) {
+        upstreamPulls += 1;
+        controller.enqueue(
+          encoder.encode(
+            `data: {"choices":[{"delta":{"content":"第${upstreamPulls}段"}}]}\n\n`,
+          ),
+        );
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+  const response = await adaptPlatformStreamResponse(upstream, { requestedModel: "m" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(upstreamPulls < 5);
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const read = async () => {
+    const { value, done } = await reader.read();
+    return done ? "" : decoder.decode(value);
+  };
+  assert.match(await read(), /"role":"assistant"/);
+  assert.match(await read(), /第1段/);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(upstreamPulls < 5);
+  assert.match(await read(), /第2段/);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(upstreamPulls < 5);
+  await reader.cancel();
+  assert.equal(upstreamCancelled, true);
+});
+
 test("adaptPlatformStreamResponse 取消流时释放上游且不抛 ReferenceError", async () => {
   const encoder = new TextEncoder();
   let upstreamCancelled = false;
@@ -930,6 +1171,34 @@ test("adaptPlatformStreamResponse 取消流时释放上游且不抛 ReferenceErr
   );
   const response = await adaptPlatformStreamResponse(upstream, { requestedModel: "m" });
   await response.body.cancel();
+  assert.equal(upstreamCancelled, true);
+});
+
+test("adaptPlatformStreamResponse 入口已中止时取消上游 body", async () => {
+  const controller = new AbortController();
+  const reason = new DOMException("already stopped", "AbortError");
+  let upstreamCancelled = false;
+  const upstream = new Response(
+    new ReadableStream({
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }),
+    {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    },
+  );
+  controller.abort(reason);
+
+  await assert.rejects(
+    () =>
+      adaptPlatformStreamResponse(upstream, {
+        requestedModel: "m",
+        signal: controller.signal,
+      }),
+    (error) => error === reason,
+  );
   assert.equal(upstreamCancelled, true);
 });
 

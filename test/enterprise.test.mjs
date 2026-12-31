@@ -13,10 +13,18 @@ import {
   needsPhoneBinding,
   normalizeEnterpriseAttempt,
 } from "../src/enterprise.mjs";
-import { renderEnterprisePhonePage, renderLoginPage } from "../src/login-page.mjs";
+import {
+  renderEnterpriseDonePage,
+  renderEnterprisePhonePage,
+  renderLoginPage,
+} from "../src/login-page.mjs";
 import { adaptPlatformBlockResponse } from "../src/platform-chat.mjs";
 import { cancelBody } from "../src/http.mjs";
-import { AuthExpiredError, BackendUnavailableError } from "../src/errors.mjs";
+import {
+  ApiError,
+  AuthExpiredError,
+  BackendUnavailableError,
+} from "../src/errors.mjs";
 
 function jsonResponse(payload, status = 200, headers = {}) {
   return new Response(JSON.stringify(payload), {
@@ -431,6 +439,31 @@ test("登录页包含厦大企业入口，绑定手机页转义账号名", () =>
   );
 });
 
+test("企业完成页单次替换占位符并保留替换元字符", () => {
+  const html = renderEnterpriseDonePage({
+    nonce: "nonce-1",
+    title: "__ACCOUNT_NAME__ __DONE_MESSAGE__ $& $` $' $$",
+    accountName: "__DONE_MESSAGE__ __NONCE__ $& $` $' $$",
+    message: "__ACCOUNT_NAME__ __NONCE__ $& $` $' $$",
+  });
+  assert.ok(
+    html.includes(
+      "<h2>__ACCOUNT_NAME__ __DONE_MESSAGE__ $&amp; $` $&#39; $$</h2>",
+    ),
+  );
+  assert.ok(
+    html.includes(
+      "<strong>__DONE_MESSAGE__ __NONCE__ $&amp; $` $&#39; $$</strong>",
+    ),
+  );
+  assert.ok(
+    html.includes(
+      "<p>__ACCOUNT_NAME__ __NONCE__ $&amp; $` $&#39; $$</p>",
+    ),
+  );
+  assert.match(html, /<style nonce="nonce-1">/);
+});
+
 test("企业短信接口映射业务错误码", async () => {
   const { fetchImpl } = makeFetch({
     "POST /uni-interface-service/assistant/auth/enterprise/desktop/attempts/attempt-1/phone/sms": () =>
@@ -457,7 +490,7 @@ test("企业短信接口映射业务错误码", async () => {
   );
 });
 
-test("远程后端与企业基址拒绝明文 HTTP", () => {
+test("远程后端、本地后端与企业基址拒绝非回环明文 HTTP", () => {
   const opts = resolveOptions(
     {},
     {
@@ -476,6 +509,22 @@ test("远程后端与企业基址拒绝明文 HTTP", () => {
   );
   assert.equal(loopback.remoteBackendURL, "http://127.0.0.1:19999");
   assert.equal(loopback.enterpriseBaseURL, "http://localhost:19999");
+
+  const remoteBackend = resolveOptions(
+    {},
+    { backendURL: "http://evil.example.com", allowRemoteBackend: true },
+  );
+  assert.equal(remoteBackend.backendURL, "http://127.0.0.1:18530");
+  const secureBackend = resolveOptions(
+    {},
+    { backendURL: "https://backend.example.com", allowRemoteBackend: true },
+  );
+  assert.equal(secureBackend.backendURL, "https://backend.example.com");
+  const loopbackBackend = resolveOptions(
+    {},
+    { backendURL: "http://127.0.0.1:19999", allowRemoteBackend: true },
+  );
+  assert.equal(loopbackBackend.backendURL, "http://127.0.0.1:19999");
 });
 
 function makeEnterpriseBackend(overrides = {}) {
@@ -565,10 +614,167 @@ async function startEnterpriseLogin(methods) {
   const controller = new AbortController();
   const session = await method.authorize({}, { signal: controller.signal });
   const url = new URL(session.url);
+  assert.ok(Number(url.port) > 0 && Number(url.port) <= 65535, `无效登录端口：${url.href}`);
   const state = url.searchParams.get("state");
   const callbackPromise = session.callback("", {});
   return { session, url, state, controller, callbackPromise };
 }
+
+test("企业登录自定义租户关键字精确匹配启用认证的租户", async () => {
+  const { backend, calls } = makeEnterpriseBackend({
+    searchEnterpriseOrganizations: async (query) => {
+      calls.organizations.push(query);
+      return [
+        { tenantId: "77", tenantName: "其他学院", authConfigured: true },
+        { tenantId: "42", tenantName: "测试学院", authConfigured: true },
+      ];
+    },
+  });
+  assert.equal(resolveOptions({}, {}).enterpriseTenantId, "10");
+  const options = resolveOptions({}, { enterpriseTenantKeyword: "测试学院" });
+  assert.equal(options.enterpriseTenantId, "");
+  const methods = createLoginMethods({
+    backend,
+    options: { ...options, enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    const payload = await start.json();
+    assert.equal(payload.tenantName, "测试学院");
+    assert.equal(calls.organizations[0].keyword, "测试学院");
+    assert.equal(calls.attempts.length, 1);
+    assert.equal(calls.attempts[0].tenantId, "42");
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录自定义租户关键字不精确或搜索失败时拒绝回退", async (t) => {
+  const cases = [
+    [
+      "无精确匹配",
+      async () => [
+        { tenantId: "77", tenantName: "其他学院", authConfigured: true },
+      ],
+    ],
+    [
+      "精确匹配未启用认证",
+      async () => [
+        { tenantId: "42", tenantName: "测试学院", authConfigured: false },
+        { tenantId: "77", tenantName: "其他学院", authConfigured: true },
+      ],
+    ],
+    [
+      "搜索失败",
+      async () => {
+        throw new Error("search failed");
+      },
+    ],
+  ];
+  for (const [name, search] of cases) {
+    await t.test(name, async () => {
+      const { backend, calls } = makeEnterpriseBackend({
+        searchEnterpriseOrganizations: search,
+      });
+      const options = resolveOptions({}, { enterpriseTenantKeyword: "测试学院" });
+      const methods = createLoginMethods({
+        backend,
+        options: { ...options, enterpriseCallbackPorts: [0] },
+      });
+      const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+      try {
+        const headers = { "content-type": "application/json", "x-login-state": state };
+        const start = await fetch(`${url.origin}/api/enterprise/start`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ state }),
+        });
+        assert.equal(start.status, 400);
+        const payload = await start.json();
+        assert.equal(payload.ok, false);
+        assert.match(payload.error, /租户/);
+        assert.equal(calls.attempts.length, 0);
+      } finally {
+        controller.abort();
+        await callbackPromise.catch(() => {});
+      }
+    });
+  }
+});
+
+test("企业登录自定义租户搜索认证失效时优先透传", async () => {
+  const { backend, calls } = makeEnterpriseBackend({
+    searchEnterpriseOrganizations: async () => {
+      throw new AuthExpiredError();
+    },
+  });
+  const options = resolveOptions({}, { enterpriseTenantKeyword: "测试学院" });
+  const methods = createLoginMethods({
+    backend,
+    options: { ...options, enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-login-state": state },
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 401);
+    const payload = await start.json();
+    assert.equal(payload.ok, false);
+    assert.match(payload.error, /登录已失效/);
+    assert.equal(calls.attempts.length, 0);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录默认租户与显式租户 ID 保留搜索失败回退", async (t) => {
+  const cases = [
+    ["默认关键字", {}, "10"],
+    ["显式租户 ID", { enterpriseTenantKeyword: "测试学院", enterpriseTenantId: "88" }, "88"],
+  ];
+  for (const [name, supplied, expectedTenantId] of cases) {
+    await t.test(name, async () => {
+      const { backend, calls } = makeEnterpriseBackend({
+        searchEnterpriseOrganizations: async () => {
+          throw new Error("search failed");
+        },
+      });
+      const options = resolveOptions({}, supplied);
+      const methods = createLoginMethods({
+        backend,
+        options: { ...options, enterpriseCallbackPorts: [0] },
+      });
+      const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+      try {
+        const headers = { "content-type": "application/json", "x-login-state": state };
+        const start = await fetch(`${url.origin}/api/enterprise/start`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ state }),
+        });
+        assert.equal(start.status, 200);
+        await start.json();
+        assert.equal(calls.attempts.length, 1);
+        assert.equal(calls.attempts[0].tenantId, expectedTenantId);
+      } finally {
+        controller.abort();
+        await callbackPromise.catch(() => {});
+      }
+    });
+  }
+});
 
 test("企业登录：跳转厦大认证并回调换票", async () => {
   const { backend, calls } = makeEnterpriseBackend();
@@ -613,6 +819,161 @@ test("企业登录：跳转厦大认证并回调换票", async () => {
     assert.equal(calls.claims[0].attemptToken, "attempt-token");
     assert.equal(calls.currentUser, 1);
     assert.deepEqual(calls.acked, [
+      { attemptId: "attempt-1", attemptToken: "attempt-token" },
+    ]);
+    assert.deepEqual(calls.cancelled, []);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录回调等待取消会取消云端事务", async () => {
+  const { backend, calls } = makeEnterpriseBackend();
+  const methods = createLoginMethods({
+    backend,
+    options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+  });
+  const method = methods.find((item) => item.label.includes("企业"));
+  const controller = new AbortController();
+  const authorization = await method.authorize({}, { signal: controller.signal });
+  const callbackController = new AbortController();
+  const callbackPromise = authorization.callback("", { signal: callbackController.signal });
+  const url = new URL(authorization.url);
+  const state = url.searchParams.get("state");
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    const rejected = assert.rejects(
+      () => callbackPromise,
+      (error) => error?.name === "AbortError",
+    );
+    callbackController.abort();
+    await rejected;
+    assert.deepEqual(calls.cancelled, [
+      { attemptId: "attempt-1", attemptToken: "attempt-token" },
+    ]);
+  } finally {
+    callbackController.abort();
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录取消会取消云端事务", async () => {
+  const { backend, calls } = makeEnterpriseBackend();
+  const methods = createLoginMethods({
+    backend,
+    options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    const rejected = assert.rejects(
+      () => callbackPromise,
+      (error) => error?.name === "AbortError",
+    );
+    controller.abort();
+    await rejected;
+    assert.deepEqual(calls.cancelled, [
+      { attemptId: "attempt-1", attemptToken: "attempt-token" },
+    ]);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业登录超时会取消云端事务", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { backend, calls } = makeEnterpriseBackend();
+  const methods = createLoginMethods({
+    backend,
+    options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+    t.mock.timers.tick(10 * 60 * 1000);
+    const result = await callbackPromise;
+    assert.equal(result.type, "failed");
+    assert.match(result.error, /超时/);
+    assert.deepEqual(calls.cancelled, [
+      { attemptId: "attempt-1", attemptToken: "attempt-token" },
+    ]);
+  } finally {
+    controller.abort();
+    await callbackPromise.catch(() => {});
+    t.mock.timers.reset();
+  }
+});
+
+test("企业登录未完成时改用短信登录会取消企业事务", async () => {
+  const { backend, calls } = makeEnterpriseBackend({
+    loginBySms: async () => ({
+      accessToken: "sms-access",
+      macKey: "sms-mac",
+      refreshToken: "sms-refresh",
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      userId: "3003",
+      tenantId: "10",
+    }),
+    getCurrentUser: async () => ({
+      userId: "3003",
+      displayName: "短信用户",
+      tenantId: "10",
+    }),
+  });
+  const methods = createLoginMethods({
+    backend,
+    options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+  });
+  const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+  try {
+    const headers = { "content-type": "application/json", "x-login-state": state };
+    const start = await fetch(`${url.origin}/api/enterprise/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state }),
+    });
+    assert.equal(start.status, 200);
+    await start.json();
+
+    const sms = await fetch(`${url.origin}/api/login`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        phone: "13800138000",
+        code: "123456",
+        state,
+      }),
+    });
+    assert.equal(sms.status, 200);
+    assert.equal((await sms.json()).ok, true);
+    const result = await callbackPromise;
+    assert.equal(result.type, "success");
+    assert.equal(result.uid, "3003");
+    assert.deepEqual(calls.cancelled, [
       { attemptId: "attempt-1", attemptToken: "attempt-token" },
     ]);
   } finally {
@@ -885,6 +1246,138 @@ test("企业登录验证凭据返回 401 时不吞掉 AuthExpiredError", async (
   } finally {
     controller.abort();
     await callbackPromise.catch(() => {});
+  }
+});
+
+test("企业回调结果查询透传取消、认证、服务错误并容忍其他查询错误", async (t) => {
+  const cases = [
+    ["AbortError", new DOMException("Aborted", "AbortError"), /企业登录已取消/],
+    ["AuthExpiredError", new AuthExpiredError(), /登录已失效/],
+    [
+      "BackendUnavailableError",
+      new BackendUnavailableError("云端暂不可用"),
+      /云端暂不可用/,
+    ],
+    [
+      "其他错误",
+      new ApiError({ status: 502, message: "结果查询失败" }),
+      /仍在处理中/,
+    ],
+    [
+      "明确 pending 状态",
+      new ApiError({
+        status: 502,
+        message: "pending",
+        raw: { status: "PENDING" },
+      }),
+      /仍在处理中/,
+    ],
+  ];
+  for (const [name, error, expected] of cases) {
+    await t.test(name, async () => {
+      const { backend, calls } = makeEnterpriseBackend({
+        claimEnterpriseAttempt: async () => ({ status: "PENDING" }),
+        getEnterpriseResult: async () => {
+          throw error;
+        },
+      });
+      const methods = createLoginMethods({
+        backend,
+        options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+      });
+      const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+      try {
+        const headers = { "content-type": "application/json", "x-login-state": state };
+        const start = await fetch(`${url.origin}/api/enterprise/start`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ state }),
+        });
+        assert.equal(start.status, 200);
+        await start.json();
+        const callback = await fetch(
+          `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${"k".repeat(43)}&state=${calls.attempts[0].state}`,
+        );
+        assert.equal(callback.status, 200);
+        assert.match(await callback.text(), expected);
+      } finally {
+        controller.abort();
+        await callbackPromise.catch(() => {});
+      }
+    });
+  }
+});
+
+test("企业绑定手机结果查询透传取消、认证、服务错误并容忍其他查询错误", async (t) => {
+  const cases = [
+    ["AbortError", new DOMException("Aborted", "AbortError"), 499, /登录已取消/],
+    ["AuthExpiredError", new AuthExpiredError(), 401, /登录已失效/],
+    [
+      "BackendUnavailableError",
+      new BackendUnavailableError("云端暂不可用"),
+      503,
+      /云端暂不可用/,
+    ],
+    ["其他错误", new ApiError({ status: 502, message: "结果查询失败" }), 400, /未返回登录凭据/],
+    [
+      "明确 pending 状态",
+      new ApiError({
+        status: 502,
+        message: "pending",
+        raw: { status: "PENDING" },
+      }),
+      400,
+      /未返回登录凭据/,
+    ],
+  ];
+  for (const [name, error, expectedStatus, expected] of cases) {
+    await t.test(name, async () => {
+      const { backend, calls } = makeEnterpriseBackend({
+        claimEnterpriseAttempt: async () => ({
+          status: "NEED_PHONE",
+          displayName: "厦大老师",
+        }),
+        bindEnterprisePhone: async () => ({ status: "PENDING" }),
+        getEnterpriseResult: async () => {
+          throw error;
+        },
+      });
+      const methods = createLoginMethods({
+        backend,
+        options: { enterpriseTenantKeyword: "厦门大学", enterpriseCallbackPorts: [0] },
+      });
+      const { url, state, controller, callbackPromise } = await startEnterpriseLogin(methods);
+      try {
+        const headers = { "content-type": "application/json", "x-login-state": state };
+        const start = await fetch(`${url.origin}/api/enterprise/start`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ state }),
+        });
+        assert.equal(start.status, 200);
+        await start.json();
+        const callback = await fetch(
+          `${url.origin}/api/desktop/auth/enterprise/oauth/callback?completion=${"m".repeat(43)}&state=${calls.attempts[0].state}`,
+        );
+        assert.match(await callback.text(), /绑定手机号/);
+        const bind = await fetch(`${url.origin}/api/enterprise/bind-phone`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            phone: "13800138000",
+            code: "123456",
+            state,
+          }),
+        });
+        assert.equal(bind.status, expectedStatus);
+        const payload = await bind.json();
+        assert.equal(payload.ok, false);
+        assert.match(payload.error, expected);
+      } finally {
+        controller.abort();
+        await callbackPromise.catch(() => {});
+      }
+    });
   }
 });
 

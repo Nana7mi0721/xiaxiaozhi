@@ -33,6 +33,7 @@ import {
 import {
   MAX_RESPONSE_BODY_BYTES,
   normalizeBackendURL,
+  normalizeFetchError,
   parseJsonResponse,
   readResponseText,
   setResponseTimeout,
@@ -475,10 +476,17 @@ test("resolveOptions 应用默认值、选项覆盖和 Magpie 动态开关", () 
   );
   assert.equal(
     resolveOptions({}, {
+      backendURL: "https://evil.example:18530",
+      allowRemoteBackend: true,
+    }).backendURL,
+    "https://evil.example:18530",
+  );
+  assert.equal(
+    resolveOptions({}, {
       backendURL: "http://evil.example:18530",
       allowRemoteBackend: true,
     }).backendURL,
-    "http://evil.example:18530",
+    "http://127.0.0.1:18530",
   );
 });
 
@@ -738,4 +746,230 @@ test("parseJsonResponse 拒绝超过 4 MiB 的响应体并取消流", async () =
     (error) => error instanceof ApiError && error.code === "RESPONSE_TOO_LARGE",
   );
   assert.equal(cancelled, true);
+});
+
+test("normalizeFetchError 仅将明确的重定向错误标记为 REDIRECT_BLOCKED", () => {
+  const coded = normalizeFetchError(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("request failed"), {
+        code: "ERR_UNEXPECTED_REDIRECT",
+      }),
+    }),
+  );
+  assert.equal(coded.code, "REDIRECT_BLOCKED");
+  for (const message of [
+    "unexpected redirect",
+    "redirect count exceeded",
+    "redirect mode is set to error",
+  ]) {
+    assert.equal(normalizeFetchError(new Error(message)).code, "REDIRECT_BLOCKED");
+    assert.equal(
+      normalizeFetchError(new TypeError("fetch failed", { cause: new Error(message) })).code,
+      "REDIRECT_BLOCKED",
+    );
+  }
+  const network = normalizeFetchError(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("redirect service unavailable"), {
+        code: "ECONNREFUSED",
+      }),
+    }),
+  );
+  assert.ok(network instanceof BackendUnavailableError);
+  const ordinary = new Error("redirect service unavailable");
+  assert.equal(normalizeFetchError(ordinary), ordinary);
+});
+
+test("chatHangyan 非流式响应体至少保留 60 秒超时", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let requestSignal;
+    const hanging = makeHangingResponse();
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return hanging.response;
+      },
+    });
+    const response = await backend.chatHangyan({
+      url: "https://ai.soho.komect.com/v1/chat/completions",
+      token: "token",
+      body: {},
+      stream: false,
+    });
+    const pending = readResponseText(response);
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(59_999);
+    assert.equal(requestSignal.aborted, false);
+    t.mock.timers.tick(1);
+    await assert.rejects(
+      () => pending,
+      (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+    );
+    assert.equal(hanging.wasCancelled(), true);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("chatHangyan 非流式等待响应头时也受 60 秒超时限制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let requestSignal;
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          requestSignal.addEventListener("abort", () => reject(requestSignal.reason), {
+            once: true,
+          });
+        });
+      },
+    });
+    const pending = backend.chatHangyan({
+      url: "https://ai.soho.komect.com/v1/chat/completions",
+      token: "token",
+      body: {},
+      stream: false,
+    });
+    const rejection = assert.rejects(
+      () => pending,
+      (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+    );
+    t.mock.timers.tick(59_999);
+    assert.equal(requestSignal.aborted, false);
+    t.mock.timers.tick(1);
+    await rejection;
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("chatHangyan 非流式成功读取后清理超时句柄", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let requestSignal;
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const response = await backend.chatHangyan({
+      url: "https://ai.soho.komect.com/v1/chat/completions",
+      token: "token",
+      body: {},
+      stream: false,
+    });
+    assert.equal(await readResponseText(response), "{}");
+    t.mock.timers.tick(60_000);
+    assert.equal(requestSignal.aborted, false);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("chatHangyan 流式请求沿用调用方 signal", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const controller = new AbortController();
+    let requestSignal;
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return new Response("data: [DONE]\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const response = await backend.chatHangyan({
+      url: "https://ai.soho.komect.com/v1/chat/completions",
+      token: "token",
+      body: {},
+      stream: true,
+      signal: controller.signal,
+    });
+    t.mock.timers.tick(120_000);
+    assert.equal(requestSignal.aborted, false);
+    const reason = new DOMException("caller stopped", "AbortError");
+    controller.abort(reason);
+    assert.equal(requestSignal.reason, reason);
+    await response.body.cancel();
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("chatHangyan 流式等待响应头受 60 秒超时限制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let requestSignal;
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          requestSignal.addEventListener("abort", () => reject(requestSignal.reason), {
+            once: true,
+          });
+        });
+      },
+    });
+    const pending = backend.chatHangyan({
+      url: "https://ai.soho.komect.com/v1/chat/completions",
+      token: "token",
+      body: {},
+      stream: true,
+    });
+    const rejection = assert.rejects(
+      () => pending,
+      (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+    );
+    t.mock.timers.tick(59_999);
+    assert.equal(requestSignal.aborted, false);
+    t.mock.timers.tick(1);
+    await rejection;
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("chatPlatformCloudStream 等待响应头受 60 秒超时限制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let requestSignal;
+    const backend = createBackendClient({
+      options: resolveOptions({}, { requestTimeoutMs: 1 }),
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          requestSignal.addEventListener("abort", () => reject(requestSignal.reason), {
+            once: true,
+          });
+        });
+      },
+    });
+    const pending = backend.chatPlatformCloudStream(
+      { accessToken: "access", macKey: "mac", tenantId: "10" },
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+    );
+    const rejection = assert.rejects(
+      () => pending,
+      (error) => error instanceof BackendUnavailableError && /请求超时/.test(error.userMessage),
+    );
+    t.mock.timers.tick(59_999);
+    assert.equal(requestSignal.aborted, false);
+    t.mock.timers.tick(1);
+    await rejection;
+  } finally {
+    t.mock.timers.reset();
+  }
 });

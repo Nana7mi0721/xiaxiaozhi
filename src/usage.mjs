@@ -41,7 +41,7 @@ function parseDateValue(value) {
   const text = String(value).trim();
   if (!text) return null;
   let candidate = text;
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(text)) {
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
     candidate = `${text.replace(" ", "T")}+08:00`;
   }
   const parsed = Date.parse(candidate);
@@ -163,6 +163,22 @@ function usageCacheKey(credentials) {
   return `${owner}|${credentialFingerprint(credentials)}`;
 }
 
+export function invalidateUsageCache(state, credentials) {
+  const current = Number(state.usageEpoch);
+  state.usageEpoch = (Number.isFinite(current) ? current : 0) + 1;
+  if (!(state.usageCache instanceof Map)) return;
+  const fp = credentialFingerprint(credentials);
+  const prefix = credentials?.uid
+    ? `${credentials.accountId || credentials.uid}|`
+    : "";
+  for (const key of [...state.usageCache.keys()]) {
+    const text = String(key);
+    if ((prefix && text.startsWith(prefix)) || text.endsWith(`|${fp}`)) {
+      state.usageCache.delete(key);
+    }
+  }
+}
+
 function pruneUsageCache(state, { keepKey = "", now = Date.now() } = {}) {
   if (!(state.usageCache instanceof Map)) return;
   for (const [key, entry] of [...state.usageCache.entries()]) {
@@ -193,8 +209,13 @@ export async function readUsage({
   state,
   signal,
 }) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   if (!(state.usageCache instanceof Map)) state.usageCache = new Map();
   if (!(state.usageInFlight instanceof Map)) state.usageInFlight = new Map();
+  if (!Number.isFinite(Number(state.usageEpoch))) state.usageEpoch = 0;
+  const epoch = state.usageEpoch;
   const cacheKey = usageCacheKey(credentials);
   pruneUsageCache(state);
   const cached = state.usageCache.get(cacheKey);
@@ -202,10 +223,7 @@ export async function readUsage({
   if (cached) state.usageCache.delete(cacheKey);
   const inFlight = state.usageInFlight;
   const existing = inFlight.get(cacheKey);
-  if (existing) return waitForPromise(existing, signal);
-  if (signal?.aborted) {
-    throw signal.reason ?? new DOMException("Aborted", "AbortError");
-  }
+  if (existing?.epoch === epoch) return waitForPromise(existing.task, signal);
 
   const user =
     credentials.displayName ||
@@ -215,6 +233,7 @@ export async function readUsage({
     "厦小智用户";
 
   const cacheResult = (value, ttl) => {
+    if (state.usageEpoch !== epoch) return value;
     state.usageCache.delete(cacheKey);
     state.usageCache.set(cacheKey, { at: Date.now(), ttl, value });
     pruneUsageCache(state, { keepKey: cacheKey });
@@ -292,9 +311,9 @@ export async function readUsage({
     }
     return cacheResult(value, options.usageCacheMs);
   })().finally(() => {
-    if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
+    if (inFlight.get(cacheKey)?.task === task) inFlight.delete(cacheKey);
   });
-  inFlight.set(cacheKey, task);
+  inFlight.set(cacheKey, { epoch, task });
   task.catch(() => {});
   return waitForPromise(task, signal);
 }

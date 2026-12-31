@@ -10,7 +10,7 @@ import {
   BackendUnavailableError,
   sanitizeMessage,
 } from "./errors.mjs";
-import { formatNumber } from "./usage.mjs";
+import { formatNumber, invalidateUsageCache } from "./usage.mjs";
 
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,7 +41,7 @@ export function parseBeijingTime(value) {
   const text = String(value).trim();
   if (!text) return null;
   let candidate = text;
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(text)) {
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
     candidate = `${text.replace(" ", "T")}+08:00`;
   } else if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
     candidate = `${text}T00:00:00+08:00`;
@@ -168,35 +168,39 @@ function claimErrorMessage(error) {
 }
 
 function inspectClaimResult(result) {
+  const retryable = (message) => ({
+    claimed: false,
+    retryable: true,
+    mapped: {
+      outcome: "failed",
+      message: message || "领取今日福利返回异常，请稍后重试。",
+    },
+    result: {},
+  });
   if (result === null || result === undefined || result === true) {
     return { claimed: true, result: {} };
   }
-  if (!isObject(result)) {
-    return { claimed: true, result: {} };
-  }
-  const reasonMapped = mapGrantReason(
-    result.code ?? result.blockReason ?? result.reason ?? "",
-  );
-  if (result.success === false) {
+  if (!isObject(result)) return retryable();
+  for (const value of [result.code, result.blockReason, result.reason]) {
+    const reasonMapped = mapGrantReason(value);
     if (reasonMapped) return { claimed: false, mapped: reasonMapped, result };
-    const message = claimErrorMessage(result);
-    const messageMapped = mapGrantReason(message);
-    if (messageMapped) return { claimed: false, mapped: messageMapped, result };
-    if (/已领取|已签到|already/i.test(message)) {
-      return {
-        claimed: false,
-        mapped: { outcome: "done", message: "今日福利已领取。" },
-        result,
-      };
-    }
+  }
+  const message = claimErrorMessage(result);
+  const messageMapped = mapGrantReason(message);
+  if (messageMapped) return { claimed: false, mapped: messageMapped, result };
+  if (/已领取|已签到|already/i.test(message)) {
     return {
       claimed: false,
-      mapped: { outcome: "failed", message },
+      mapped: { outcome: "done", message: "今日福利已领取。" },
       result,
     };
   }
+  if (result.success === false) return retryable(message);
+  if (result.success === true) return { claimed: true, result };
+  if (/未成功|不成功|unsuccessful|not\s+successful|失败|error|failed/i.test(message)) {
+    return retryable(message);
+  }
   if (
-    result.success === true ||
     result.receiveRecordId ||
     result.balance !== undefined ||
     result.amount !== undefined ||
@@ -204,35 +208,10 @@ function inspectClaimResult(result) {
   ) {
     return { claimed: true, result };
   }
-  if (reasonMapped) return { claimed: false, mapped: reasonMapped, result };
-  const message = claimErrorMessage(result);
-  const messageMapped = mapGrantReason(message);
-  if (messageMapped) return { claimed: false, mapped: messageMapped, result };
-  if (/已领取|already/i.test(message)) {
-    return {
-      claimed: false,
-      mapped: { outcome: "done", message: "今日福利已领取。" },
-      result,
-    };
+  if (/成功|(?<!un)\bsuccess(?:ful)?\b/i.test(message)) {
+    return { claimed: true, result };
   }
-  if (/成功|success/i.test(message)) return { claimed: true, result };
-  return {
-    claimed: false,
-    mapped: { outcome: "failed", message: message || "领取今日福利失败，请稍后重试。" },
-    result,
-  };
-}
-
-function clearUsageCache(state, credentials) {
-  if (!(state.usageCache instanceof Map)) return;
-  const fp = credentialFingerprint(credentials);
-  const prefix = credentials.uid ? `${credentials.accountId || credentials.uid}|` : "";
-  for (const key of [...state.usageCache.keys()]) {
-    const text = String(key);
-    if ((prefix && text.startsWith(prefix)) || text.endsWith(`|${fp}`)) {
-      state.usageCache.delete(key);
-    }
-  }
+  return retryable(message);
 }
 
 export function createCheckinHook({ backend, state }) {
@@ -262,7 +241,6 @@ export function createCheckinHook({ backend, state }) {
     const run = (async () => {
       try {
         await backend.ensureRunning();
-        const now = Date.now();
         const [configRes, eligibilityRes] = await Promise.allSettled([
           backend.getActivityConfig(credentials),
           backend.getActivityEligibility(credentials),
@@ -292,21 +270,23 @@ export function createCheckinHook({ backend, state }) {
         }
         const config = configRes.status === "fulfilled" ? configRes.value : null;
         const eligibility = eligibilityRes.value;
+        const now = Date.now();
         const evaluation = evaluateCheckin({ config, eligibility, now });
         if (evaluation.outcome !== "claim") {
           return {
             outcome: evaluation.outcome,
             message: evaluation.message,
             ...(evaluation.outcome === "done"
-              ? { until: nextMidnightShanghai(now) }
+              ? { until: nextMidnightShanghai() }
               : {}),
             signIn: "kept",
           };
         }
         const giftType = evaluation.action;
+        const claimNow = Date.now();
         const idempotencyOwner =
           credentials.uid || credentials.ownerUserId || `fp-${fp}`;
-        const idempotencyKey = `${idempotencyOwner}-${giftType}-${shanghaiDateKey(now)}`;
+        const idempotencyKey = `${idempotencyOwner}-${giftType}-${shanghaiDateKey(claimNow)}`;
         let result;
         try {
           result = await backend.receiveActivityGift(
@@ -328,7 +308,7 @@ export function createCheckinHook({ backend, state }) {
               outcome: codeMapped.outcome,
               message: codeMapped.message,
               ...(codeMapped.outcome === "done"
-                ? { until: nextMidnightShanghai(now) }
+                ? { until: nextMidnightShanghai() }
                 : {}),
               signIn: "kept",
             };
@@ -340,7 +320,7 @@ export function createCheckinHook({ backend, state }) {
               outcome: messageMapped.outcome,
               message: messageMapped.message,
               ...(messageMapped.outcome === "done"
-                ? { until: nextMidnightShanghai(now) }
+                ? { until: nextMidnightShanghai() }
                 : {}),
               signIn: "kept",
             };
@@ -349,7 +329,7 @@ export function createCheckinHook({ backend, state }) {
             return {
               outcome: "done",
               message: "今日福利已领取。",
-              until: nextMidnightShanghai(now),
+              until: nextMidnightShanghai(),
               signIn: "kept",
             };
           }
@@ -357,11 +337,18 @@ export function createCheckinHook({ backend, state }) {
         }
         const inspected = inspectClaimResult(result);
         if (!inspected.claimed) {
+          if (inspected.retryable) {
+            throw new ApiError({
+              status: 502,
+              code: "CHECKIN_CLAIM_FAILED",
+              message: inspected.mapped.message,
+            });
+          }
           return {
             outcome: inspected.mapped.outcome,
             message: inspected.mapped.message,
             ...(inspected.mapped.outcome === "done"
-              ? { until: nextMidnightShanghai(now) }
+              ? { until: nextMidnightShanghai() }
               : {}),
             signIn: "kept",
           };
@@ -379,12 +366,12 @@ export function createCheckinHook({ backend, state }) {
             : "领取成功。",
           300,
         );
-        clearUsageCache(state, credentials);
+        invalidateUsageCache(state, credentials);
         return {
           outcome: "claimed",
           credit,
           message: rawMessage,
-          until: nextMidnightShanghai(now),
+          until: nextMidnightShanghai(),
           signIn: "kept",
         };
       } catch (error) {

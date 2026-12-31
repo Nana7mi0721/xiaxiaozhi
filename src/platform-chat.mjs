@@ -9,6 +9,7 @@ import {
   InputError,
   UpstreamChatError,
   isAbortError,
+  isAuthFailureCode,
   sanitizeMessage,
 } from "./errors.mjs";
 import {
@@ -170,17 +171,20 @@ export function buildPlatformMessages(messages) {
   const trailingTools = list
     .slice(lastUserIndex + 1)
     .filter((message) => message.role === "tool" || message.role === "function");
-  let userContent;
+  let userContent = normalizeContentForPlatform(lastUser.content);
   if (trailingTools.length) {
-    userContent = trailingTools
+    const toolText = trailingTools
       .map((message, index) => {
         const label = message.name || message.toolCallId || `工具${index + 1}`;
         return `[工具结果 ${label}]\n${contentToText(message.content)}`.trim();
       })
       .filter(Boolean)
       .join("\n\n");
-  } else {
-    userContent = normalizeContentForPlatform(lastUser.content);
+    if (typeof userContent === "string") {
+      userContent = userContent ? `${userContent}\n\n${toolText}` : toolText;
+    } else if (Array.isArray(userContent)) {
+      userContent = [...userContent, { type: "text", text: toolText }];
+    }
   }
   const emptyUser =
     typeof userContent === "string"
@@ -215,7 +219,7 @@ export function deriveConversationId({
     if (value) return hashId("h", `${accountId}\0${value}`);
   }
   const { firstUserText, firstSystemText } = extractConversationSeed(messages);
-  const seed = firstUserText || firstSystemText;
+  const seed = [firstSystemText, firstUserText].filter(Boolean).join("\0");
   if (!seed) return `${CONVERSATION_ID_PREFIX}-r-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
   return hashId("c", `${accountId}\0${seed}`);
 }
@@ -259,17 +263,17 @@ function looksLikeInvalidKey(text) {
   return /api\s*密钥无效|invalid[_\s-]?api[_\s-]?key/i.test(String(text ?? ""));
 }
 
-export function mapPlatformChatError(rawMessage, { status = 502 } = {}) {
+export function mapPlatformChatError(rawMessage, { status = 502, code = "" } = {}) {
   const raw = String(rawMessage ?? "").trim();
   const friendly = sanitizeMessage(raw, "厦小智平台模型请求失败，请稍后重试。", 300);
-  if (looksLikeInvalidKey(raw) || status === 401) {
+  if (isAuthFailureCode(code) || looksLikeInvalidKey(raw) || status === 401) {
     return new UpstreamChatError(
       "厦小智登录凭据无效或已过期，请重新登录插件。",
       {
         status: 401,
         code: "PLATFORM_AUTH_INVALID",
         type: "authentication_error",
-        signIn: "kept",
+        signIn: "expired",
       },
     );
   }
@@ -334,14 +338,21 @@ function extractTextFromValue(value) {
   return "";
 }
 
-function extractPlatformChunk(payload) {
-  if (!isObject(payload)) return { content: "", reasoning: "", finishReason: null, error: "" };
+export function extractPlatformChunk(payload) {
+  if (!isObject(payload)) {
+    return { content: "", reasoning: "", finishReason: null, error: "", errorCode: "" };
+  }
   const errorMessage =
     payload.error !== undefined
       ? extractErrorMessage(payload, "")
       : payload.code !== undefined && !SUCCESS_CODES.has(String(payload.code).trim().toUpperCase()) && !payload.choices
         ? extractErrorMessage(payload, "")
         : "";
+  const errorCode = String(
+    [payload.error?.code, payload.error?.type, payload.code].find(
+      (value) => value !== undefined && value !== null && String(value).trim(),
+    ) ?? "",
+  );
   const choice = Array.isArray(payload.choices) ? payload.choices[0] : null;
   const delta = isObject(choice?.delta)
     ? choice.delta
@@ -370,7 +381,17 @@ function extractPlatformChunk(payload) {
         ? choice.finish_reason
         : null,
     error: errorMessage,
+    errorCode,
   };
+}
+
+function errorFromPlatformChunk(chunk) {
+  if (isAuthFailureCode(chunk.errorCode)) {
+    return mapPlatformChatError(chunk.error || chunk.errorCode, {
+      code: chunk.errorCode,
+    });
+  }
+  return chunk.error ? mapPlatformChatError(chunk.error) : null;
 }
 
 export async function* parseSseStream(body, { signal } = {}) {
@@ -483,7 +504,8 @@ function consumePayloadValue(value, output) {
   }
   if (!isObject(value)) return;
   const chunk = extractPlatformChunk(value);
-  if (chunk.error) throw mapPlatformChatError(chunk.error);
+  const error = errorFromPlatformChunk(chunk);
+  if (error) throw error;
   if (chunk.content) output.content.push(chunk.content);
   if (chunk.reasoning) output.reasoning.push(chunk.reasoning);
 }
@@ -559,6 +581,13 @@ export async function adaptPlatformStreamResponse(upstreamResponse, { requestedM
     const { content, reasoning } = aggregatePlatformBlockParts(payload);
     return responseFromParts(content, reasoning, requestedModel);
   }
+  if (signal?.aborted) {
+    const reason = signal.reason ?? new DOMException("Aborted", "AbortError");
+    try {
+      void Promise.resolve(upstreamResponse.body?.cancel?.(reason)).catch(() => {});
+    } catch {}
+    throw reason;
+  }
   let closed = false;
   let streamController = null;
   const abortReason = () =>
@@ -583,17 +612,21 @@ export async function adaptPlatformStreamResponse(upstreamResponse, { requestedM
     return iteratorClosing;
   };
   const onExternalAbort = () => abortStream();
-  const onAbort = () => {
-    if (closed) return;
-    closed = true;
-    void closeIterator();
-    try {
-      streamController?.error(abortReason());
-    } catch {}
-  };
   const detachAbort = () => {
     signal?.removeEventListener?.("abort", onExternalAbort);
     signal?.removeEventListener?.("abort", onAbort);
+  };
+  const cleanup = () => {
+    detachAbort();
+    return closeIterator();
+  };
+  const onAbort = () => {
+    if (closed) return;
+    closed = true;
+    void cleanup();
+    try {
+      streamController?.error(abortReason());
+    } catch {}
   };
   if (signal) {
     if (signal.aborted) {
@@ -616,7 +649,8 @@ export async function adaptPlatformStreamResponse(upstreamResponse, { requestedM
       const parsed = parseJsonSafe(raw);
       if (parsed === null) continue;
       const chunk = extractPlatformChunk(parsed);
-      if (chunk.error) throw mapPlatformChatError(chunk.error);
+      const error = errorFromPlatformChunk(chunk);
+      if (error) throw error;
       if (chunk.finishReason) finishReason = chunk.finishReason;
       if (chunk.content || chunk.reasoning) {
         first = chunk;
@@ -645,86 +679,113 @@ export async function adaptPlatformStreamResponse(upstreamResponse, { requestedM
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
+  const pending = [
+    chunkObject({ id, created, model: requestedModel, delta: { role: "assistant" } }),
+    chunkObject({
+      id,
+      created,
+      model: requestedModel,
+      delta: {
+        ...(first.content ? { content: first.content } : {}),
+        ...(first.reasoning ? { reasoning_content: first.reasoning } : {}),
+      },
+    }),
+  ];
+  let completionPending = false;
+  const queueFinish = (controller) => {
+    completionPending = true;
+    controller.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify(
+          chunkObject({
+            id,
+            created,
+            model: requestedModel,
+            delta: {},
+            finishReason: finishReason || "stop",
+          }),
+        )}\n\n`,
+      ),
+    );
+  };
   const stream = new ReadableStream({
-    start(controller) {
+    highWaterMark: 0,
+    async pull(controller) {
       streamController = controller;
       if (closed) {
         try {
           controller.error(abortReason());
         } catch {}
-        void closeIterator();
         return;
       }
-      const send = (object) => {
-        if (!closed) {
-          try {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(object)}\n\n`));
-          } catch {}
-        }
-      };
-      const sendChunk = (delta, reason = null) =>
-        send(chunkObject({ id, created, model: requestedModel, delta, finishReason: reason }));
-      const sendDone = (reason = finishReason || "stop") => {
-        if (closed) return;
-        sendChunk({}, reason);
+      if (pending.length) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(pending.shift())}\n\n`));
+        return;
+      }
+      if (completionPending) {
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         closed = true;
         controller.close();
-      };
-      const pump = async () => {
-        try {
-          if (closed) return;
-          sendChunk({ role: "assistant" });
-          sendChunk({
-            ...(first.content ? { content: first.content } : {}),
-            ...(first.reasoning ? { reasoning_content: first.reasoning } : {}),
-          });
-          while (!closed) {
-            const next = await iterator.next();
-            if (next.done) break;
-            const raw = String(next.value?.data ?? "").trim();
-            if (!raw) continue;
-            if (raw === "[DONE]") break;
-            const parsed = parseJsonSafe(raw);
-            if (parsed === null) continue;
-            const chunk = extractPlatformChunk(parsed);
-            if (chunk.finishReason) finishReason = chunk.finishReason;
-            if (chunk.error) {
-              sendChunk({ content: `\n\n[流式输出中断：${sanitizeMessage(chunk.error, "上游返回错误", 200)}]` });
-              break;
-            }
-            if (chunk.content || chunk.reasoning) {
-              sendChunk({
-                ...(chunk.content ? { content: chunk.content } : {}),
-                ...(chunk.reasoning ? { reasoning_content: chunk.reasoning } : {}),
+        await cleanup();
+        return;
+      }
+      try {
+        while (!closed) {
+          const next = await iterator.next();
+          if (next.done) {
+            if (!finishReason) {
+              throw new UpstreamChatError("厦小智平台流式响应中断，请稍后重试。", {
+                status: 502,
+                code: "STREAM_INCOMPLETE",
+                type: "upstream_error",
               });
             }
-          }
-          if (!closed) sendDone();
-        } catch (error) {
-          if (closed) return;
-          if (signal?.aborted || streamAbort.signal.aborted || isAbortError(error)) {
-            closed = true;
-            try {
-              controller.error(signal?.aborted ? abortReason() : error);
-            } catch {}
+            queueFinish(controller);
             return;
           }
-          sendChunk({
-            content: `\n\n[流式输出中断：${sanitizeMessage(error?.message, "上游连接中断", 200)}]`,
-          });
-          if (!closed) sendDone();
-        } finally {
-          detachAbort();
-          await closeIterator();
+          const raw = String(next.value?.data ?? "").trim();
+          if (!raw) continue;
+          if (raw === "[DONE]") {
+            queueFinish(controller);
+            return;
+          }
+          const parsed = parseJsonSafe(raw);
+          if (parsed === null) continue;
+          const chunk = extractPlatformChunk(parsed);
+          const error = errorFromPlatformChunk(chunk);
+          if (error) throw error;
+          if (chunk.finishReason) finishReason = chunk.finishReason;
+          if (chunk.content || chunk.reasoning) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify(
+                  chunkObject({
+                    id,
+                    created,
+                    model: requestedModel,
+                    delta: {
+                      ...(chunk.content ? { content: chunk.content } : {}),
+                      ...(chunk.reasoning ? { reasoning_content: chunk.reasoning } : {}),
+                    },
+                  }),
+                )}\n\n`,
+              ),
+            );
+            return;
+          }
         }
-      };
-      void pump();
+      } catch (error) {
+        if (closed) return;
+        closed = true;
+        void cleanup();
+        try {
+          controller.error(error);
+        } catch {}
+      }
     },
     async cancel() {
       closed = true;
-      detachAbort();
-      await closeIterator();
+      await cleanup();
     },
   });
   return new Response(stream, { status: 200, headers: sseHeaders() });
@@ -786,5 +847,6 @@ export async function readPlatformErrorResponse(response, { signal } = {}) {
     payload !== null
       ? extractErrorMessage(payload, text || `HTTP ${response.status}`)
       : text || `HTTP ${response.status}`;
-  return mapPlatformChatError(message, { status: response.status });
+  const code = payload !== null ? extractPlatformChunk(payload).errorCode : "";
+  return mapPlatformChatError(message, { status: response.status, code });
 }

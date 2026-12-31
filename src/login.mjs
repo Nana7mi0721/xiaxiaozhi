@@ -15,7 +15,11 @@ import {
   isAbortError,
   sanitizeMessage,
 } from "./errors.mjs";
-import { ENTERPRISE_CALLBACK_PORTS } from "./constants.mjs";
+import {
+  DEFAULT_ENTERPRISE_TENANT_ID,
+  DEFAULT_ENTERPRISE_TENANT_KEYWORD,
+  ENTERPRISE_CALLBACK_PORTS,
+} from "./constants.mjs";
 import {
   renderEnterpriseDonePage,
   renderEnterpriseErrorPage,
@@ -332,40 +336,66 @@ async function finalizeSmsLogin({ backend, raw, signal }) {
 }
 
 async function resolveEnterpriseTenant(backend, options, { signal } = {}) {
-  const keyword = String(
-    options.enterpriseTenantKeyword || "厦门大学",
-  ).trim();
+  const keyword =
+    String(options.enterpriseTenantKeyword || DEFAULT_ENTERPRISE_TENANT_KEYWORD).trim() ||
+    DEFAULT_ENTERPRISE_TENANT_KEYWORD;
+  const configuredTenantId = String(options.enterpriseTenantId || "").trim();
+  const strictTenant =
+    keyword !== DEFAULT_ENTERPRISE_TENANT_KEYWORD && !configuredTenantId;
   const fallback = {
-    tenantId: String(options.enterpriseTenantId || "10").trim() || "10",
+    tenantId: configuredTenantId || DEFAULT_ENTERPRISE_TENANT_ID,
     tenantName: keyword,
   };
-  if (typeof backend.searchEnterpriseOrganizations !== "function") return fallback;
+  const notFound = () =>
+    new InputError(`未找到名为“${keyword}”且已启用企业认证的企业租户。`);
+  if (typeof backend.searchEnterpriseOrganizations !== "function") {
+    if (strictTenant) throw notFound();
+    return fallback;
+  }
+  let list;
   try {
-    const list = await backend.searchEnterpriseOrganizations({
+    list = await backend.searchEnterpriseOrganizations({
       keyword,
       profile: options.networkProfile,
       signal,
     });
-    if (!Array.isArray(list) || !list.length) return fallback;
-    const exact = list.find(
-      (item) =>
-        String(item?.tenantName ?? "").trim() === keyword &&
-        item?.authConfigured !== false,
-    );
-    const configured = list.find((item) => item?.authConfigured === true);
-    const chosen = exact || configured || list[0];
-    const tenantId = String(chosen?.tenantId ?? "").trim();
-    if (!tenantId) return fallback;
-    return {
-      tenantId,
-      tenantName: String(chosen?.tenantName ?? keyword).trim() || keyword,
-    };
   } catch (error) {
-    if (error instanceof AuthExpiredError || isAbortError(error) || signal?.aborted) {
+    if (
+      isAbortError(error) ||
+      signal?.aborted ||
+      error instanceof AuthExpiredError ||
+      error instanceof BackendUnavailableError
+    ) {
       throw error;
     }
+    if (strictTenant) throw notFound();
     return fallback;
   }
+  if (!Array.isArray(list) || !list.length) {
+    if (strictTenant) throw notFound();
+    return fallback;
+  }
+  const exact = list.find(
+    (item) =>
+      String(item?.tenantName ?? "").trim() === keyword &&
+      item?.authConfigured !== false,
+  );
+  if (strictTenant) {
+    const tenantId = String(exact?.tenantId ?? "").trim();
+    if (!tenantId) throw notFound();
+    return {
+      tenantId,
+      tenantName: String(exact?.tenantName ?? keyword).trim() || keyword,
+    };
+  }
+  const configured = list.find((item) => item?.authConfigured === true);
+  const chosen = exact || configured || list[0];
+  const tenantId = String(chosen?.tenantId ?? "").trim();
+  if (!tenantId) return fallback;
+  return {
+    tenantId,
+    tenantName: String(chosen?.tenantName ?? keyword).trim() || keyword,
+  };
 }
 
 async function finalizeEnterpriseLogin({ backend, attempt, data, signal }) {
@@ -408,6 +438,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
   let port = 0;
   let closed = false;
   let settled = false;
+  let enterpriseCompleted = false;
   let authInFlight = false;
   let enterprise = null;
   let resolveResult;
@@ -451,10 +482,12 @@ async function startSmsLoginServer({ backend, options, signal }) {
       clearTimeout(timeoutTimer);
       timeoutTimer = null;
     }
-    if (enterprise && !settled) {
+    if (enterprise && !enterpriseCompleted) {
+      const activeAttempt = enterprise;
+      enterprise = null;
       try {
         void backend
-          .cancelEnterpriseAttempt?.(enterprise.attemptId, enterprise.attemptToken)
+          .cancelEnterpriseAttempt?.(activeAttempt.attemptId, activeAttempt.attemptToken)
           .catch?.(() => {});
       } catch {}
     }
@@ -636,7 +669,14 @@ async function startSmsLoginServer({ backend, options, signal }) {
             );
             credentials = extractEnterpriseCredentials(data);
           } catch (error) {
-            if (isAbortError(error) || signal?.aborted) throw error;
+            if (
+              isAbortError(error) ||
+              signal?.aborted ||
+              error instanceof AuthExpiredError ||
+              error instanceof BackendUnavailableError
+            ) {
+              throw error;
+            }
           }
         }
         if (settled || closed) {
@@ -696,6 +736,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
           }),
           nonce,
         );
+        enterpriseCompleted = true;
         resolveResult(success);
         const closer = setTimeout(() => close(), 250);
         closer.unref?.();
@@ -928,7 +969,16 @@ async function startSmsLoginServer({ backend, options, signal }) {
                 { signal: signal ?? undefined },
               );
               credentials = extractEnterpriseCredentials(data);
-            } catch {}
+            } catch (error) {
+              if (
+                isAbortError(error) ||
+                signal?.aborted ||
+                error instanceof AuthExpiredError ||
+                error instanceof BackendUnavailableError
+              ) {
+                throw error;
+              }
+            }
           }
           if (settled || closed) {
             sendJson(res, 409, { ok: false, error: "登录已完成，请关闭此页面。" });
@@ -957,6 +1007,7 @@ async function startSmsLoginServer({ backend, options, signal }) {
             accountId: success.accountId,
             displayName: success.displayName,
           });
+          enterpriseCompleted = true;
           resolveResult(success);
           const closer = setTimeout(() => close(), 250);
           closer.unref?.();
@@ -1279,7 +1330,14 @@ export function createRefreshHook({ backend }) {
       const now = Date.now();
       if (Number(fresh.expires) <= now + 30_000) return undefined;
       const changed =
-        fresh.accessToken !== (storedAuth.access || storedAuth.accessToken) ||
+        String(fresh.accessToken) !== String(storedAuth.access || storedAuth.accessToken || "") ||
+        String(fresh.macKey) !== String(storedAuth.macKey || "") ||
+        String(fresh.refreshToken) !==
+          String(storedAuth.refreshToken || storedAuth.refresh || "") ||
+        String(fresh.tenantId) !== String(storedAuth.tenantId ?? "") ||
+        String(fresh.loginTenantId) !==
+          String(storedAuth.loginTenantId ?? storedAuth.tenantId ?? "") ||
+        String(fresh.sessionId) !== String(storedAuth.sessionId || "") ||
         Number(fresh.expires) > Number(storedAuth.expires || 0);
       if (!changed) return undefined;
       const success = toAuthSuccess(fresh);

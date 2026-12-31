@@ -69,12 +69,15 @@ export function resolveOptions(input = {}, options = {}) {
       ? merged.enterpriseTenantKeyword.trim().slice(0, 64)
       : DEFAULT_ENTERPRISE_TENANT_KEYWORD;
   const enterpriseTenantId =
-    typeof merged.enterpriseTenantId === "string" && merged.enterpriseTenantId.trim()
-      ? merged.enterpriseTenantId.trim().slice(0, 32)
-      : DEFAULT_ENTERPRISE_TENANT_ID;
+    typeof supplied.enterpriseTenantId === "string" && supplied.enterpriseTenantId.trim()
+      ? supplied.enterpriseTenantId.trim().slice(0, 32)
+      : enterpriseTenantKeyword === DEFAULT_ENTERPRISE_TENANT_KEYWORD
+        ? DEFAULT_ENTERPRISE_TENANT_ID
+        : "";
   const resolved = {
     backendURL: normalizeBackendURL(merged.backendURL, DEFAULT_BACKEND_URL, {
       allowRemote: allowRemoteBackend,
+      requireHttpsForRemote: allowRemoteBackend,
     }),
     backendMode: backendMode(merged.backendMode, defaults.backendMode),
     remoteBackendURL,

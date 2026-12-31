@@ -550,6 +550,12 @@ test("auth.refresh 在同账号凭据更新时刷新", async () => {
     ...current,
     access: "fresh-access",
     accessToken: "fresh-access",
+    macKey: "fresh-mac",
+    refresh: "fresh-refresh",
+    refreshToken: "fresh-refresh",
+    tenantId: "10",
+    loginTenantId: "10",
+    sessionId: "",
     expires: freshExpiresSec * 1000,
   });
   assert.equal(unchanged, undefined);
@@ -569,6 +575,38 @@ test("auth.refresh 在同账号凭据更新时刷新", async () => {
     },
   });
   assert.equal(await offline(current), undefined);
+});
+
+test("auth.refresh 比较令牌、租户、会话与过期时间变化", async () => {
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  const raw = {
+    access_token: "access",
+    mac_key: "mac",
+    refresh_token: "refresh",
+    expires,
+    tenant_id: "10",
+    login_tenant_id: "10",
+    session_id: "session-1",
+    user_id: "1001",
+  };
+  const current = toAuthSuccess(normalizeCredentials(raw));
+  const cases = [
+    ["accessToken", { access_token: "new-access" }, "access", "new-access"],
+    ["macKey", { mac_key: "new-mac" }, "macKey", "new-mac"],
+    ["refreshToken", { refresh_token: "new-refresh" }, "refreshToken", "new-refresh"],
+    ["tenantId", { tenant_id: "20" }, "tenantId", "20"],
+    ["loginTenantId", { login_tenant_id: "20" }, "loginTenantId", "20"],
+    ["sessionId", { session_id: "session-2" }, "sessionId", "session-2"],
+    ["expires", { expires: expires + 60 }, "expires", (expires + 60) * 1000],
+  ];
+  for (const [field, patch, output, expected] of cases) {
+    const refresh = createRefreshHook({
+      backend: { getLastLogin: async () => ({ ...raw, ...patch }) },
+    });
+    const updated = await refresh(current);
+    assert.ok(updated, field);
+    assert.equal(updated[output], expected, field);
+  }
 });
 
 test("短信空响应不会合并本机旧账号凭据", async () => {
